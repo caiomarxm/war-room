@@ -21,13 +21,17 @@ from wr.modules.decisions.core.models import (
     DecisionStub,
     DecisionSupersedeResult,
     GrillPack,
+    LinkedDecision,
 )
 from wr.modules.decisions.database.decision_repository import decision_repository
 from wr.modules.decisions.database.tables import DecisionRow
-from wr.modules.docs.public import LinkedSectionGist, RankedSearchHit, SearchHit, doc_service
+from wr.modules.docs.public import LinkedSectionGist, LinkEntry, RankedSearchHit, SearchHit, doc_service
 from wr.modules.tickets.public import Ticket, ticket_service
 
 _DECISION_COUNTER_KEY = "last_decision_id"
+_MAX_GRILL_LINKED_DECISIONS = 6
+_MAX_GRILL_LINKED_SECTIONS = 6
+_MAX_GRILL_SEARCH_HITS = 5
 
 
 class DecisionService:
@@ -201,6 +205,7 @@ class DecisionService:
         session: Session,
         *,
         ticket_public_id: str | None = None,
+        full: bool = False,
     ) -> GrillPack:
         """Assemble a compact HITL grilling bundle around a target or open grilling ticket."""
         open_grilling = ticket_service.list_open_grilling_stubs(session)
@@ -212,29 +217,69 @@ class DecisionService:
             target_ticket = ticket_service.get_ticket_by_public_id(session, open_grilling[0].public_id)
 
         active_rows = decision_repository.list_by_status(session, DecisionStatus.ACTIVE)
-        active_decisions = self._prioritize_decisions_for_ticket(active_rows, target_ticket)
-
+        linked_decisions: list[LinkedDecision] = []
+        linked_decision_ids: set[str] = set()
         search_hits: list[SearchHit] = []
         linked_sections: list[LinkedSectionGist] = []
+
         if target_ticket is not None:
+            outbound, inbound = doc_service.list_links_for_entity(
+                session,
+                entity_kind=EntityKind.TICKET,
+                entity_id=target_ticket.public_id,
+            )
+            alias_out, alias_in = doc_service.list_links_for_entity(
+                session,
+                entity_kind=EntityKind.DOC,
+                entity_id=target_ticket.public_id,
+            )
+            linked_ids = self._extract_linked_decision_ids(outbound + alias_out, inbound + alias_in)
+            active_by_id = {row.id: row for row in active_rows}
+            dec_limit = len(linked_ids) if full else _MAX_GRILL_LINKED_DECISIONS
+            for dec_id in linked_ids:
+                row = active_by_id.get(dec_id)
+                if row is None:
+                    continue
+                linked_decision_ids.add(row.id)
+                linked_decisions.append(
+                    LinkedDecision(id=row.id, summary=row.summary, detail=row.detail, topic=row.topic)
+                )
+                if len(linked_decisions) >= dec_limit:
+                    break
+
             seed_text = f"{target_ticket.question} {target_ticket.title}".strip()
             keyword_query = extract_query_keywords(seed_text)
+            hit_limit = 10 if full else _MAX_GRILL_SEARCH_HITS
             if keyword_query:
-                ranked = doc_service.search_sections(session, query=keyword_query, limit=5) + self.search_decisions(
-                    session, query=keyword_query, limit=5
+                ranked = doc_service.search_sections(session, query=keyword_query, limit=hit_limit) + (
+                    self.search_decisions(session, query=keyword_query, limit=hit_limit + len(linked_decision_ids))
                 )
                 ranked.sort(key=lambda item: (item.rank, item.hit.id, item.hit.section_id or 0))
-                search_hits = [item.hit for item in ranked[:5]]
+                search_hits = [
+                    item.hit
+                    for item in ranked
+                    if not (item.hit.entity_kind == SearchEntityKind.DECISION and item.hit.id in linked_decision_ids)
+                ][:hit_limit]
+
+            section_limit = 20 if full else _MAX_GRILL_LINKED_SECTIONS
             linked_sections = doc_service.list_linked_doc_section_gists(
                 session,
                 entity_kind=EntityKind.TICKET,
                 entity_id=target_ticket.public_id,
-                limit=6,
+                limit=section_limit,
             )
+
+        active_decisions = self._prioritize_decisions_for_ticket(
+            active_rows,
+            target_ticket,
+            linked_ids=linked_decision_ids,
+            limit=None if full else 15,
+        )
 
         return GrillPack(
             target_ticket=target_ticket,
             open_grilling_tickets=open_grilling,
+            linked_decisions=linked_decisions,
             active_decisions=active_decisions,
             search_hits=search_hits,
             linked_sections=linked_sections,
@@ -277,23 +322,45 @@ class DecisionService:
         return self._to_model(saved)
 
     @staticmethod
+    def _extract_linked_decision_ids(outbound: list[LinkEntry], inbound: list[LinkEntry]) -> list[str]:
+        """Return unique decision IDs referenced by either outbound or inbound link edges."""
+        ids: list[str] = []
+        seen: set[str] = set()
+        for link in outbound:
+            if link.dst_kind == EntityKind.DECISION and link.dst_id not in seen:
+                seen.add(link.dst_id)
+                ids.append(link.dst_id)
+        for link in inbound:
+            if link.src_kind == EntityKind.DECISION and link.src_id not in seen:
+                seen.add(link.src_id)
+                ids.append(link.src_id)
+        return ids
+
+    @staticmethod
     def _prioritize_decisions_for_ticket(
         rows: list[DecisionRow],
         target_ticket: Ticket | None,
+        *,
+        linked_ids: set[str] | None = None,
+        limit: int | None = 15,
     ) -> list[DecisionStub]:
-        """Put active decisions whose topic overlaps the ticket text first, keeping all active ones."""
+        """Put linked decisions first, then topic-word overlap, keeping active decisions ordered."""
         if target_ticket is None:
-            return [DecisionStub(id=row.id, summary=row.summary, topic=row.topic) for row in rows[:15]]
+            capped = rows if limit is None else rows[:limit]
+            return [DecisionStub(id=row.id, summary=row.summary, topic=row.topic) for row in capped]
 
         ticket_words = set(extract_query_keywords(f"{target_ticket.title} {target_ticket.question}").lower().split())
+        linked = linked_ids or set()
 
-        def relevance_key(row: DecisionRow) -> tuple[int, str]:
+        def relevance_key(row: DecisionRow) -> tuple[int, int, str]:
+            is_linked = 0 if row.id in linked else 1
             topic_words = set(row.topic.lower().split()) if row.topic else set()
             overlap = len(ticket_words & topic_words)
-            return (-overlap, row.id)
+            return (is_linked, -overlap, row.id)
 
         ordered = sorted(rows, key=relevance_key)
-        return [DecisionStub(id=row.id, summary=row.summary, topic=row.topic) for row in ordered[:15]]
+        capped = ordered if limit is None else ordered[:limit]
+        return [DecisionStub(id=row.id, summary=row.summary, topic=row.topic) for row in capped]
 
     @staticmethod
     def _to_model(row: DecisionRow) -> Decision:

@@ -40,9 +40,9 @@ Decisions & grilling:
   grill       Build a compact HITL grilling context pack around a ticket
 
 Docs & retrieval:
-  doc         Add (`add`), replace (`update`), or archive (`archive`) sectioned Markdown docs
+  doc         Add (`add`), replace (`update`), list (`list`), or archive (`archive`) docs
   search      Porter FTS5 BM25 + ID/path boost search across sections and decisions
-  read        Read a doc (full, --outline, --section), ticket, or decision (D#)
+  read        Read a doc (auto-outlines long docs; --outline, --section, --full), ticket, or D#
   links       Show outbound and inbound cross-entity graph links (capped at 30)
 
 Artifacts & export:

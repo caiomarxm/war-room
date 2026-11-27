@@ -113,16 +113,21 @@ def handle_supersede(args: argparse.Namespace) -> int:
 
 def handle_grill(args: argparse.Namespace) -> int:
     """Handle `wr grill` by assembling the HITL grilling pack."""
+    include_full = bool(getattr(args, "full", False))
     pack = run_with_room_session(
         args,
-        lambda session, _t, _s: decision_service.build_grill_pack(session, ticket_public_id=args.ticket_id),
+        lambda session, _t, _s: decision_service.build_grill_pack(
+            session,
+            ticket_public_id=args.ticket_id,
+            full=include_full,
+        ),
     )
     room_flag = f" -r {args.room}" if getattr(args, "room", None) else ""
     ticket_flag = f" --ticket {args.ticket_id}" if args.ticket_id else ""
     return emit_command_output(
         args,
         pack,
-        human_text=_format_grill_human(pack),
+        human_text=_format_grill_human(pack, full=include_full),
         command_key="grill",
         next_cmd=f"wr grill{room_flag}{ticket_flag} --json --full",
     )
@@ -139,8 +144,8 @@ def _format_supersede_human(result: DecisionSupersedeResult) -> str:
     return f"Superseded {result.superseded_id} -> {result.replaced_by_id}: {result.replacement_summary}"
 
 
-def _format_grill_human(pack: GrillPack) -> str:
-    """Format `wr grill` context pack for quick terminal review."""
+def _format_grill_human(pack: GrillPack, *, full: bool = False) -> str:
+    """Format `wr grill` context pack with linked decisions, linked sections, and search hits."""
     lines: list[str] = []
     if pack.target_ticket:
         lines.append(f"Target ticket: {pack.target_ticket.public_id} — {pack.target_ticket.title}")
@@ -150,6 +155,32 @@ def _format_grill_human(pack: GrillPack) -> str:
         lines.append("Target ticket: none")
     lines.append(f"Open grilling tickets: {len(pack.open_grilling_tickets)}")
     lines.append(f"Active decisions: {len(pack.active_decisions)}")
-    for hit in pack.search_hits[:5]:
-        lines.append(f"  hit: {hit.id} | {hit.heading} — {hit.gist}")
+
+    if pack.linked_decisions:
+        shown_decs = pack.linked_decisions if full else pack.linked_decisions[:6]
+        lines.append(f"Linked decisions ({len(pack.linked_decisions)}):")
+        for dec in shown_decs:
+            topic_part = f" ({dec.topic})" if dec.topic else ""
+            detail_clean = " ".join(dec.detail.split())
+            if detail_clean:
+                detail_text = detail_clean if full or len(detail_clean) <= 200 else f"{detail_clean[:200]}..."
+                lines.append(f"  {dec.id}{topic_part}: {dec.summary} — {detail_text}")
+            else:
+                lines.append(f"  {dec.id}{topic_part}: {dec.summary}")
+    elif pack.active_decisions:
+        top_decs = pack.active_decisions if full else pack.active_decisions[:3]
+        lines.append("Relevant decisions:")
+        for stub in top_decs:
+            topic_part = f" ({stub.topic})" if stub.topic else ""
+            lines.append(f"  {stub.id}{topic_part}: {stub.summary}")
+
+    if pack.linked_sections:
+        shown_secs = pack.linked_sections if full else pack.linked_sections[:6]
+        lines.append(f"Linked sections ({len(pack.linked_sections)}):")
+        for sec in shown_secs:
+            lines.append(f"  {sec.doc_id} #{sec.ord} (~{sec.token_est} tok) | {sec.heading} — {sec.gist}")
+
+    shown_hits = pack.search_hits if full else pack.search_hits[:5]
+    for hit in shown_hits:
+        lines.append(f"  hit: {hit.id} | {hit.heading} (~{hit.token_est} tok) — {hit.gist}")
     return "\n".join(lines)

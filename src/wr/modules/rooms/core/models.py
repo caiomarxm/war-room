@@ -132,6 +132,8 @@ class ResumePayload(BaseModel):
         default=None,
         description="Highest-priority unblocked open ticket from `wr ready` logic.",
     )
+    ready_afk_count: int = Field(default=0, description="Count of unblocked open AFK tickets ready to dispatch.")
+    ready_hitl_count: int = Field(default=0, description="Count of unblocked open HITL tickets awaiting user input.")
     open_fog: list[FogStub] = Field(default_factory=list, description="Open fog items (capped unless --full).")
     out_of_scope_count: int = Field(default=0, description="Count of out-of-scope entries.")
 

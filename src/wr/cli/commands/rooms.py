@@ -61,12 +61,16 @@ def register_room_commands(
     room_sub = p_room.add_subparsers(dest="room_cmd", metavar="<action>", required=True)
     p_room_notes = room_sub.add_parser(
         "notes",
-        help="Replace standing room notes",
+        help="Read or replace standing room notes",
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=('Examples:\n  wr room notes -r alpha "Plain English, brief, evidence over opinion."'),
+        epilog=(
+            "Examples:\n"
+            "  wr room notes -r alpha\n"
+            '  wr room notes -r alpha "Plain English, brief, evidence over opinion."'
+        ),
     )
-    p_room_notes.add_argument("text", help="Notes text.")
+    p_room_notes.add_argument("text", nargs="?", default=None, help="Notes text to set; omit to read current notes.")
     p_room_notes.set_defaults(handler=handle_room_notes)
     p_room_dest = room_sub.add_parser(
         "destination",
@@ -212,7 +216,17 @@ def handle_init(args: argparse.Namespace) -> int:
 
 
 def handle_room_notes(args: argparse.Namespace) -> int:
-    """Handle `wr room notes`."""
+    """Handle `wr room notes` (read when `text` omitted; replace when provided)."""
+    if args.text is None:
+        room = run_with_room_session(args, lambda session, _t, _s: room_service.get_room(session))
+        human = room.notes.strip() or f"(no notes for '{room.slug}')"
+        return emit_command_output(
+            args,
+            room,
+            human_text=human,
+            command_key="default",
+            next_cmd=f"wr room notes -r {room.slug} --json --full",
+        )
     room = run_with_room_session(args, lambda session, _t, _s: room_service.set_room_notes(session, notes=args.text))
     return emit_command_output(
         args,
@@ -240,12 +254,23 @@ def handle_room_destination(args: argparse.Namespace) -> int:
 
 def handle_room_show(args: argparse.Namespace) -> int:
     """Handle `wr room show`."""
+    include_full = bool(getattr(args, "full", False))
     result = run_with_room_session(args, lambda session, _t, _s: room_service.get_room_show(session))
     hist = ", ".join(f"{item.destination} ({item.set_at})" for item in result.destination_history)
+    notes_clean = result.room.notes.strip()
+    if not notes_clean:
+        notes_line = "Notes: (none)"
+    elif include_full or len(notes_clean) <= 300:
+        notes_line = f"Notes ({len(notes_clean)} chars):\n{notes_clean}"
+    else:
+        notes_line = (
+            f"Notes ({len(notes_clean)} chars; run `wr room notes -r {result.room.slug}` for full):\n"
+            f"{notes_clean[:300]}..."
+        )
     human = (
         f"Room {result.room.slug}\n"
         f"Destination: {result.room.destination}\n"
-        f"Notes: {len(result.room.notes)} chars\n"
+        f"{notes_line}\n"
         f"History: {hist or '(none)'}"
     )
     return emit_command_output(
@@ -253,7 +278,7 @@ def handle_room_show(args: argparse.Namespace) -> int:
         result,
         human_text=human,
         command_key="default",
-        next_cmd=f"wr resume -r {result.room.slug}",
+        next_cmd=f"wr room show -r {result.room.slug} --json --full",
     )
 
 
@@ -280,7 +305,7 @@ def handle_resume(args: argparse.Namespace) -> int:
     return emit_command_output(
         args,
         payload,
-        human_text=_format_resume_human(payload),
+        human_text=_format_resume_human(payload, full=include_full),
         command_key="resume",
         next_cmd=f"wr resume -r {payload.slug} --json --full",
     )
@@ -418,25 +443,60 @@ def _format_list_human(result: RoomListResult) -> str:
     return "\n".join(lines)
 
 
-def _format_resume_human(payload: ResumePayload) -> str:
-    """Format `wr resume` as a tight multi-section summary."""
+def _format_resume_human(payload: ResumePayload, *, full: bool = False) -> str:
+    """Format `wr resume` as a tight multi-section summary (expanded when `full=True`)."""
     lines = [f"Room: {payload.slug} | phase={payload.phase} | goal={payload.goal or '-'}"]
     if payload.destination:
         lines.append(f"Destination: {payload.destination}")
     if payload.frontier:
-        lines.append("Frontier: " + "; ".join(payload.frontier[:4]))
-    lines.append(f"Tickets: {len(payload.open_tickets)} open, {len(payload.in_progress_tickets)} in_progress")
+        frontier_items = payload.frontier if full else payload.frontier[:4]
+        lines.append("Frontier: " + "; ".join(frontier_items))
+
+    type_counts: dict[str, int] = {}
+    for stub in payload.open_tickets:
+        label = f"{stub.ticket_type.value}/{stub.execution_mode.value}"
+        type_counts[label] = type_counts.get(label, 0) + 1
+    breakdown = ", ".join(f"{count} {label}" for label, count in type_counts.items())
+    open_summary = f"{len(payload.open_tickets)} open" + (f" ({breakdown})" if breakdown else "")
+    ready_summary = f" | ready: {payload.ready_afk_count} afk, {payload.ready_hitl_count} hitl"
+    lines.append(f"Tickets: {open_summary}, {len(payload.in_progress_tickets)} in_progress{ready_summary}")
+
+    if full and (payload.in_progress_tickets or payload.open_tickets):
+        for stub in [*payload.in_progress_tickets, *payload.open_tickets]:
+            assignee = f" @{stub.assignee}" if stub.assignee else ""
+            lines.append(
+                f"  - {stub.public_id} [{stub.ticket_type.value}/{stub.execution_mode.value}/{stub.status.value}]"
+                f"{assignee} {stub.title}"
+            )
     if payload.suggested_next_ticket:
         nxt = payload.suggested_next_ticket
-        lines.append(f"Next ready: {nxt.public_id} [{nxt.ticket_type.value}] {nxt.title}")
+        lines.append(f"Next ready: {nxt.public_id} [{nxt.ticket_type.value}/{nxt.execution_mode.value}] {nxt.title}")
     if payload.active_decisions:
-        dec_list = ", ".join(f"{dec.id}: {dec.summary}" for dec in payload.active_decisions[:5])
-        lines.append(f"Decisions ({len(payload.active_decisions)}): {dec_list}")
-    if payload.notes.strip():
-        lines.append(f"Notes: {payload.notes.strip()[:120]}{'...' if len(payload.notes.strip()) > 120 else ''}")
+        shown_decisions = payload.active_decisions if full else payload.active_decisions[:5]
+        dec_list = ", ".join(f"{dec.id}: {dec.summary}" for dec in shown_decisions)
+        suffix = (
+            f" ... (+{len(payload.active_decisions) - 5} more)"
+            if not full and len(payload.active_decisions) > 5
+            else ""
+        )
+        lines.append(f"Decisions ({len(payload.active_decisions)}): {dec_list}{suffix}")
+    notes_clean = payload.notes.strip()
+    if notes_clean:
+        if full or len(notes_clean) <= 120:
+            lines.append(f"Notes: {notes_clean}")
+        else:
+            lines.append(
+                f"Notes: {notes_clean[:120]}... ({len(notes_clean)} chars — `wr room notes -r {payload.slug}`)"
+            )
     if payload.open_fog:
-        fog_line = "; ".join(f"{stub.id}: {stub.text[:60]}" for stub in payload.open_fog[:4])
-        lines.append(f"Fog open ({len(payload.open_fog)}): {fog_line}")
+        if full:
+            lines.append(f"Fog open ({len(payload.open_fog)}):")
+            for stub in payload.open_fog:
+                lines.append(f"  - {stub.id}: {stub.text}")
+        else:
+            fog_line = "; ".join(f"{stub.id}: {stub.text[:60]}" for stub in payload.open_fog[:4])
+            more = f" ... (`wr fog list -r {payload.slug}`)" if len(payload.open_fog) > 4 else ""
+            lines.append(f"Fog open ({len(payload.open_fog)}): {fog_line}{more}")
     if payload.out_of_scope_count:
         lines.append(f"Out of scope: {payload.out_of_scope_count} (wr out list -r {payload.slug})")
     return "\n".join(lines)

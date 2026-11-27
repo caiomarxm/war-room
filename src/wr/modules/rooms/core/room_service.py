@@ -11,6 +11,7 @@ from wr.commons.errors import NotFoundError, ValidationError
 from wr.commons.types import (
     DocKind,
     EntityKind,
+    ExecutionMode,
     LinkType,
     SearchResultKind,
     TicketEdgeType,
@@ -310,14 +311,10 @@ class RoomService:
         history_rows = room_repository.list_recent_phase_history(session, limit=history_limit)
         ready_result = ticket_service.find_unblocked_ready_tickets(session)
         suggested_next = ready_result.tickets[0] if ready_result.tickets else None
+        ready_afk_count = sum(1 for item in ready_result.tickets if item.execution_mode == ExecutionMode.AFK)
+        ready_hitl_count = sum(1 for item in ready_result.tickets if item.execution_mode == ExecutionMode.HITL)
 
-        frontier_bullets = self._extract_frontier_bullets(
-            room_row.frontier,
-            goal=room_row.goal,
-            destination=room_row.destination,
-            open_count=len(open_tickets),
-            in_progress_count=len(in_progress_tickets),
-        )
+        frontier_bullets = self._extract_frontier_bullets(room_row.frontier)
 
         fog_limit = None if full else _MAX_RESUME_OPEN_FOG
         open_fog = fog_service.list_open_fog(session).items
@@ -331,15 +328,21 @@ class RoomService:
             notes=room_row.notes,
             phase=room_row.phase,
             goal=room_row.goal,
-            frontier=frontier_bullets[:_MAX_RESUME_FRONTIER_BULLETS],
+            frontier=frontier_bullets if full else frontier_bullets[:_MAX_RESUME_FRONTIER_BULLETS],
             open_tickets=open_tickets,
             in_progress_tickets=in_progress_tickets,
             active_decisions=active_decisions,
             phase_history=[self._to_phase_transition(row) for row in history_rows],
             suggested_next_ticket=suggested_next,
+            ready_afk_count=ready_afk_count,
+            ready_hitl_count=ready_hitl_count,
             open_fog=open_fog,
             out_of_scope_count=out_count,
         )
+
+    def get_room(self: RoomService, session: Session) -> Room:
+        """Return the current room metadata model."""
+        return self._to_room_model(self._require_room_row(session))
 
     def set_room_notes(self: RoomService, session: Session, *, notes: str) -> Room:
         """Replace the room notes field (not stored as a doc)."""
@@ -469,8 +472,9 @@ class RoomService:
         target: str,
         outline: bool = False,
         section: str | None = None,
+        full: bool = False,
     ) -> DocFullResult | DocOutlineResult | DocSectionResult | DecisionReadResult | TicketReadResult:
-        """Read a document (full, outline, or single section), decision (`D#`), or ticket (`public_id`)."""
+        """Read a document (smart auto-outline on long docs, --outline, --section, or --full), decision, or ticket."""
         clean_target = target.strip()
         if not clean_target:
             raise ValidationError(
@@ -484,7 +488,7 @@ class RoomService:
                 return doc_service.read_doc_section(session, doc.doc_id, section)
             if outline:
                 return doc_service.read_doc_outline(session, doc.doc_id)
-            return doc_service.read_doc_full(session, doc.doc_id)
+            return doc_service.read_doc_smart(session, doc.doc_id, full=full)
 
         if outline or section is not None:
             raise NotFoundError(
@@ -757,30 +761,14 @@ class RoomService:
         return rel.parts[0]
 
     @staticmethod
-    def _extract_frontier_bullets(
-        frontier_text: str,
-        *,
-        goal: str,
-        destination: str,
-        open_count: int,
-        in_progress_count: int,
-    ) -> list[str]:
-        """Parse up to 8 bullet lines from `room.frontier`, or synthesize concise fallback bullets."""
+    def _extract_frontier_bullets(frontier_text: str) -> list[str]:
+        """Parse non-empty bullet lines from `room.frontier` (empty when unset)."""
         bullets: list[str] = []
         for raw_line in frontier_text.splitlines():
             cleaned = raw_line.strip().lstrip("-* ").strip()
             if cleaned:
                 bullets.append(cleaned)
-        if bullets:
-            return bullets[:_MAX_RESUME_FRONTIER_BULLETS]
-
-        fallback: list[str] = []
-        if goal:
-            fallback.append(f"Goal: {goal}")
-        if destination:
-            fallback.append(f"Destination: {destination}")
-        fallback.append(f"Work: {open_count} open, {in_progress_count} in progress")
-        return fallback
+        return bullets
 
     @staticmethod
     def _to_room_model(row: RoomRow) -> Room:

@@ -5,14 +5,16 @@ from __future__ import annotations
 from sqlmodel import Session
 
 from wr.commons.errors import ConflictError, NotFoundError, ValidationError
-from wr.commons.markdown import extract_markdown_links, split_markdown_sections
+from wr.commons.markdown import estimate_tokens, extract_markdown_links, split_markdown_sections
 from wr.commons.types import DocKind, DocStatus, EntityKind, LinkType, utc_now_iso
 from wr.modules.docs.core.models import (
     Doc,
     DocArchiveResult,
     DocFullResult,
+    DocListResult,
     DocOutlineResult,
     DocSectionResult,
+    DocStub,
     DocWriteResult,
     LinkedSectionGist,
     LinkEntry,
@@ -26,6 +28,7 @@ from wr.modules.docs.database.fts_repository import fts_repository
 from wr.modules.docs.database.tables import DocRow, LinkRow, SectionRow
 
 MAX_LINKS_RETURNED = 30
+AUTO_OUTLINE_TOKEN_THRESHOLD = 400
 
 
 class DocService:
@@ -147,15 +150,54 @@ class DocService:
             sections=[self._to_section_outline(sec) for sec in section_rows],
         )
 
-    def read_doc_outline(self: DocService, session: Session, doc_id: str) -> DocOutlineResult:
+    def read_doc_outline(
+        self: DocService,
+        session: Session,
+        doc_id: str,
+        *,
+        auto_outlined: bool = False,
+    ) -> DocOutlineResult:
         """Return only the ordered headings, gists, and token estimates for a document."""
         row = self._require_doc_row(session, doc_id)
         section_rows = doc_repository.list_sections_for_doc(session, row.doc_id)
+        total_tokens = sum(sec.token_est for sec in section_rows) or estimate_tokens(row.body)
         return DocOutlineResult(
             doc_id=row.doc_id,
             kind=DocKind(row.kind),
             title=row.title,
             status=DocStatus(row.status),
+            sections=[self._to_section_outline(sec) for sec in section_rows],
+            total_token_est=total_tokens,
+            auto_outlined=auto_outlined,
+        )
+
+    def read_doc_smart(
+        self: DocService,
+        session: Session,
+        doc_id: str,
+        *,
+        full: bool = False,
+    ) -> DocFullResult | DocOutlineResult:
+        """Return full doc when short or `full=True`; auto-outline long docs to protect context."""
+        row = self._require_doc_row(session, doc_id)
+        section_rows = doc_repository.list_sections_for_doc(session, row.doc_id)
+        total_tokens = sum(sec.token_est for sec in section_rows) or estimate_tokens(row.body)
+        if not full and total_tokens > AUTO_OUTLINE_TOKEN_THRESHOLD:
+            return DocOutlineResult(
+                doc_id=row.doc_id,
+                kind=DocKind(row.kind),
+                title=row.title,
+                status=DocStatus(row.status),
+                sections=[self._to_section_outline(sec) for sec in section_rows],
+                total_token_est=total_tokens,
+                auto_outlined=True,
+            )
+        return DocFullResult(
+            doc_id=row.doc_id,
+            kind=DocKind(row.kind),
+            title=row.title,
+            status=DocStatus(row.status),
+            body=row.body,
             sections=[self._to_section_outline(sec) for sec in section_rows],
         )
 
@@ -292,6 +334,42 @@ class DocService:
         """Return every document stored in the war room."""
         return [self._to_doc_model(row) for row in doc_repository.list_all_docs(session)]
 
+    def list_docs(
+        self: DocService,
+        session: Session,
+        *,
+        kind: DocKind | None = None,
+        include_archived: bool = False,
+    ) -> DocListResult:
+        """List compact document stubs filtered by optional kind and archived visibility."""
+        rows = doc_repository.list_all_docs(session)
+        sections = doc_repository.list_all_sections(session)
+        counts: dict[str, int] = {}
+        tokens: dict[str, int] = {}
+        for sec in sections:
+            counts[sec.doc_id] = counts.get(sec.doc_id, 0) + 1
+            tokens[sec.doc_id] = tokens.get(sec.doc_id, 0) + sec.token_est
+
+        stubs: list[DocStub] = []
+        for row in rows:
+            status = DocStatus(row.status)
+            doc_kind = DocKind(row.kind)
+            if not include_archived and status != DocStatus.ACTIVE:
+                continue
+            if kind is not None and doc_kind != kind:
+                continue
+            stubs.append(
+                DocStub(
+                    doc_id=row.doc_id,
+                    kind=doc_kind,
+                    title=row.title,
+                    status=status,
+                    section_count=counts.get(row.doc_id, 0),
+                    token_est=tokens.get(row.doc_id, 0) or estimate_tokens(row.body),
+                )
+            )
+        return DocListResult(docs=stubs)
+
     def list_active_design_docs(self: DocService, session: Session) -> list[Doc]:
         """Return all active `kind='design'` documents ordered by `doc_id`."""
         rows = doc_repository.list_docs_by_kind_and_status(session, kind=DocKind.DESIGN, status=DocStatus.ACTIVE)
@@ -404,7 +482,15 @@ class DocService:
         gists: list[LinkedSectionGist] = []
         for doc_id in doc_ids:
             for section in doc_repository.list_sections_for_doc(session, doc_id):
-                gists.append(LinkedSectionGist(doc_id=doc_id, heading=section.heading, gist=section.gist))
+                gists.append(
+                    LinkedSectionGist(
+                        doc_id=doc_id,
+                        heading=section.heading,
+                        gist=section.gist,
+                        ord=section.ord,
+                        token_est=section.token_est,
+                    )
+                )
                 if len(gists) >= limit:
                     return gists
         return gists

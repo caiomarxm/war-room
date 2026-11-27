@@ -86,7 +86,7 @@ def build_shared_flags_parser(*, suppress_defaults: bool = True) -> argparse.Arg
         dest="full",
         action="store_true",
         default=default_flag,
-        help="Lift output token caps (debug use only).",
+        help="Lift output truncation and token caps in both text and JSON modes.",
     )
     return parent
 

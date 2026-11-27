@@ -65,6 +65,23 @@ class DocArchiveResult(BaseModel):
     idempotent: bool = Field(default=False, description="True when the document was already archived.")
 
 
+class DocStub(BaseModel):
+    """Compact document entry returned by `wr doc list`."""
+
+    doc_id: str = Field(description="Unique document slug.")
+    kind: DocKind = Field(description="Document category ('research', 'note', or 'design').")
+    title: str = Field(description="Human-readable document title.")
+    status: DocStatus = Field(description="Document lifecycle status ('active' or 'archived').")
+    section_count: int = Field(default=0, description="Number of parsed sections.")
+    token_est: int = Field(default=0, description="Estimated total tokens across sections.")
+
+
+class DocListResult(BaseModel):
+    """Ordered list of documents returned by `wr doc list`."""
+
+    docs: list[DocStub] = Field(default_factory=list, description="Matching documents ordered by doc_id.")
+
+
 class DocOutlineResult(BaseModel):
     """Document metadata paired with its ordered section outline."""
 
@@ -74,6 +91,11 @@ class DocOutlineResult(BaseModel):
     title: str = Field(description="Document title.")
     status: DocStatus = Field(description="Document status.")
     sections: list[SectionOutline] = Field(default_factory=list, description="Ordered section outlines.")
+    total_token_est: int = Field(default=0, description="Estimated total tokens across all sections.")
+    auto_outlined: bool = Field(
+        default=False,
+        description="True when `wr read` returned an outline automatically because the doc exceeded the default cap.",
+    )
 
 
 class DocSectionResult(BaseModel):
@@ -150,3 +172,5 @@ class LinkedSectionGist(BaseModel):
     doc_id: str = Field(description="Linked document slug.")
     heading: str = Field(description="Section heading.")
     gist: str = Field(description="Short section gist.")
+    ord: int = Field(default=0, description="Zero-based section order for `--section` lookup.")
+    token_est: int = Field(default=0, description="Estimated token count for this section.")

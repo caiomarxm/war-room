@@ -18,6 +18,7 @@ from wr.modules.decisions.public import DecisionReadResult
 from wr.modules.docs.public import (
     DocArchiveResult,
     DocFullResult,
+    DocListResult,
     DocOutlineResult,
     DocSectionResult,
     DocWriteResult,
@@ -39,10 +40,11 @@ def register_doc_commands(
         "doc",
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Add, update, or archive sectioned Markdown documents indexed in SQLite FTS5.",
+        description="Add, update, list, or archive sectioned Markdown documents indexed in SQLite FTS5.",
         epilog=(
             "Examples:\n"
             '  cat notes.md | wr doc add -r alpha --doc-id research/01-fts --kind research --title "FTS5" --stdin\n'
+            "  wr doc list -r alpha\n"
             "  wr doc archive -r alpha research/01-fts"
         ),
     )
@@ -102,6 +104,33 @@ def register_doc_commands(
     )
     p_doc_archive.add_argument("doc_id", help="Document slug to archive.")
     p_doc_archive.set_defaults(handler=handle_doc_archive)
+
+    p_doc_list = doc_sub.add_parser(
+        "list",
+        help="List documents (active by default)",
+        parents=[shared],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="List documents in the room with kind, section count, and estimated token size.",
+        epilog=(
+            "Examples:\n"
+            "  wr doc list -r alpha\n"
+            "  wr doc list -r alpha --kind research\n"
+            "  wr doc list -r alpha --all --json"
+        ),
+    )
+    p_doc_list.add_argument(
+        "--kind",
+        default=None,
+        choices=[item.value for item in DocKind],
+        help="Optional kind filter (research, note, or design).",
+    )
+    p_doc_list.add_argument(
+        "--all",
+        dest="include_archived",
+        action="store_true",
+        help="Include archived documents alongside active ones.",
+    )
+    p_doc_list.set_defaults(handler=handle_doc_list)
 
     p_search = subparsers.add_parser(
         "search",
@@ -210,6 +239,27 @@ def handle_doc_update(args: argparse.Namespace) -> int:
     )
 
 
+def handle_doc_list(args: argparse.Namespace) -> int:
+    """Handle `wr doc list` by listing documents with section count and token estimates."""
+    kind = DocKind(args.kind) if args.kind else None
+    result = run_with_room_session(
+        args,
+        lambda session, _t, _s: doc_service.list_docs(
+            session,
+            kind=kind,
+            include_archived=bool(args.include_archived),
+        ),
+    )
+    room_flag = f" -r {args.room}" if getattr(args, "room", None) else ""
+    return emit_command_output(
+        args,
+        result,
+        human_text=_format_doc_list_human(result),
+        command_key="default",
+        next_cmd=f"wr doc list{room_flag} --json --full",
+    )
+
+
 def handle_search(args: argparse.Namespace) -> int:
     """Handle `wr search` by delegating to `room_service.search_knowledge`."""
     result = run_with_room_session(
@@ -233,6 +283,7 @@ def handle_search(args: argparse.Namespace) -> int:
 
 def handle_read(args: argparse.Namespace) -> int:
     """Handle `wr read <target>` across documents, sections, tickets, and decisions."""
+    include_full = bool(getattr(args, "full", False))
     result = run_with_room_session(
         args,
         lambda session, _t, _s: room_service.read_entity(
@@ -240,6 +291,7 @@ def handle_read(args: argparse.Namespace) -> int:
             target=args.target,
             outline=bool(args.outline),
             section=args.section,
+            full=include_full,
         ),
     )
     room_flag = f" -r {args.room}" if getattr(args, "room", None) else ""
@@ -308,6 +360,17 @@ def _format_doc_archive_human(result: DocArchiveResult) -> str:
     return f"Archived doc {result.doc_id} [{result.kind.value}]{suffix}: {result.title}"
 
 
+def _format_doc_list_human(result: DocListResult) -> str:
+    """Format `wr doc list` one compact line per document."""
+    if not result.docs:
+        return "No matching documents."
+    lines: list[str] = []
+    for doc in result.docs:
+        tag = doc.kind.value if doc.status.value == "active" else f"{doc.kind.value}/{doc.status.value}"
+        lines.append(f"{doc.doc_id} [{tag}] (~{doc.token_est} tok, {doc.section_count} sec) — {doc.title}")
+    return "\n".join(lines)
+
+
 def _format_search_human(result: SearchResult) -> str:
     """Format `wr search` hits one per line."""
     if not result.hits:
@@ -324,6 +387,11 @@ def _format_read_human(
     if isinstance(result, DocOutlineResult):
         header = f"{result.doc_id} [{result.kind.value}] — {result.title}"
         rows = [f"  h{s.level} #{s.ord} (~{s.token_est} tok) {s.heading}: {s.gist}" for s in result.sections]
+        if result.auto_outlined:
+            rows.append(
+                f"[auto-outlined: ~{result.total_token_est} tok exceeds 400-tok default; "
+                "pass --section <#> or --full to read body]"
+            )
         return "\n".join([header, *rows])
     if isinstance(result, DocSectionResult):
         sec = result.section

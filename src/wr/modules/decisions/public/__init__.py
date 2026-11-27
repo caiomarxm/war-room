@@ -8,6 +8,7 @@ from wr.modules.decisions.core.models import (
     DecisionStub,
     DecisionSupersedeResult,
     GrillPack,
+    LinkedDecision,
 )
 
 __all__ = [
@@ -18,5 +19,6 @@ __all__ = [
     "DecisionStub",
     "DecisionSupersedeResult",
     "GrillPack",
+    "LinkedDecision",
     "decision_service",
 ]

@@ -56,6 +56,15 @@ class DecisionReadResult(BaseModel):
     decision: Decision = Field(description="Full decision details.")
 
 
+class LinkedDecision(BaseModel):
+    """Active decision directly linked to a grilling ticket, including concise rationale."""
+
+    id: str = Field(description="Decision identifier (`D#`).")
+    summary: str = Field(description="One-line decision summary.")
+    detail: str = Field(default="", description="Supporting rationale or constraints.")
+    topic: str = Field(default="", description="Optional topic tag.")
+
+
 class GrillPack(BaseModel):
     """Compact human-in-the-loop grilling context pack returned by `wr grill`."""
 
@@ -63,6 +72,10 @@ class GrillPack(BaseModel):
     open_grilling_tickets: list[TicketStub] = Field(
         default_factory=list,
         description="All currently open grilling tickets.",
+    )
+    linked_decisions: list[LinkedDecision] = Field(
+        default_factory=list,
+        description="Active decisions directly linked to the target ticket (with detail).",
     )
     active_decisions: list[DecisionStub] = Field(
         default_factory=list,
