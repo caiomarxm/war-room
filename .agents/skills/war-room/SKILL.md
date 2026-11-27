@@ -1,7 +1,7 @@
 ---
 name: war-room
 description: >-
-  Runs a war room: a multi-step effort where the agent coordinates subagents, tracks work in `wr`, and grills the user on decisions. Use when the user starts, resumes, or mentions a war room. Not for one-off code edits or Jira tickets.
+  Runs a war room: a multi-step effort where the agent coordinates subagents, tracks work in `wr`, and grills the user on decisions. Use when the user starts, resumes, or mentions a war room. Not for one-off code edits or Jira tickets. For the orchestrator only. A subagent working one ticket from a brief should not load this.
 ---
 
 ## You orchestrate. You do not do.
@@ -77,6 +77,7 @@ Fresh subagents do not inherit this skill or your shell env:
 ```text
 Room: -r <slug>
 Ticket: <ticket-id>
+Do not read the war-room skill. This brief and `wr <cmd> --help` are all you need.
 Scope: <repo/dir/files>
 Question: <one focused question>
 Output shape: <table / verdict / prototype / patch>
