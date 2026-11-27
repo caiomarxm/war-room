@@ -26,7 +26,7 @@ Write brief, plain English, the way Churchill meant it; define every term on fir
 
 - **Take the destination.** The user brings the **destination** (spec, decision, or change) — set it without grilling them. If one session can finish the work, skip the room and ask how to proceed.
 - **Initialize.** Run `wr init <slug> --destination "..."`; put standing context and skills to consult in `wr room notes` (or `--notes` on init). Update destination changes with `wr room destination`; history is kept.
-- **Resume cold.** Call `wr resume` for the map snapshot in one shot; never scan `prototypes/` or dump whole docs. Zoom in with `wr search`, `wr read` (`--outline` / `--section` first), and `wr links`. Track phases with `wr phase set`.
+- **Resume cold.** Call `wr resume` for the map snapshot in one shot; read standing notes with `wr room notes -r <slug>` (omit text to read). Never scan `prototypes/` or dump whole docs (`wr read` auto-outlines long docs; zoom with `wr doc list`, `wr search`, `wr read --section`, and `wr links`). Track phases with `wr phase set`.
 - **Reset at boundaries.** Start a fresh chat at phase or wave boundaries (~80–120k tokens or after compaction) and run `wr resume` so threads never snowball into marathons.
 
 ## 2. Chart the frontier and the fog
@@ -55,7 +55,7 @@ Grill breadth-first to surface open questions and first steps.
 
 ## 5. Grill, decide, and design
 
-- **Grilling (HITL).** Pull a compact context pack with `wr grill` first. Open with a plain-English recap of where we are. Ask one question at a time, recommendation first, with concrete numbers — never answer a request for numbers with more questions. When re-asking, repeat only the question.
+- **Grilling (HITL).** Pull context with `wr grill` first (includes linked decisions and sections). If forming a recommendation still needs reading multiple research docs, delegate prep to a fast subagent instead of deep-reading in the parent. Open with a plain-English recap of where we are. Ask one question at a time, recommendation first, with concrete numbers — never answer a request for numbers with more questions. When re-asking, repeat only the question.
 - **Decisions.** Never lock a decision alone; if unsure whether the user decided, ask. When a ticket's answer is a decision, use `wr ticket close --decide "<summary>"` in one step (not `close` + `wr decide`); otherwise `wr decide` (`D#`). Replace older calls with `wr supersede` rather than overwriting history; update or close tickets a decision invalidates.
 - **Design rooms.** Store design chapters, style contracts, and specs as `design` docs (`wr doc add`) instead of parallel files, and verify evidence chains across decisions, research, and tickets with `wr links`.
 
