@@ -1,0 +1,85 @@
+[importlinter]
+root_package = wr
+
+[importlinter:contract:cli-uses-public-boundaries]
+name = CLI must only import vertical modules via public/
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.cli
+forbidden_modules =
+    wr.modules.artifacts.core
+    wr.modules.artifacts.database
+    wr.modules.decisions.core
+    wr.modules.decisions.database
+    wr.modules.docs.core
+    wr.modules.docs.database
+    wr.modules.rooms.core
+    wr.modules.rooms.database
+    wr.modules.tickets.core
+    wr.modules.tickets.database
+
+[importlinter:contract:protect-artifacts-internals]
+name = Artifacts core and database are private to artifacts
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.modules.decisions
+    wr.modules.docs
+    wr.modules.rooms
+    wr.modules.tickets
+forbidden_modules =
+    wr.modules.artifacts.core
+    wr.modules.artifacts.database
+
+[importlinter:contract:protect-decisions-internals]
+name = Decisions core and database are private to decisions
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.modules.artifacts
+    wr.modules.docs
+    wr.modules.rooms
+    wr.modules.tickets
+forbidden_modules =
+    wr.modules.decisions.core
+    wr.modules.decisions.database
+
+[importlinter:contract:protect-docs-internals]
+name = Docs core and database are private to docs
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.modules.artifacts
+    wr.modules.decisions
+    wr.modules.rooms
+    wr.modules.tickets
+forbidden_modules =
+    wr.modules.docs.core
+    wr.modules.docs.database
+
+[importlinter:contract:protect-rooms-internals]
+name = Rooms core and database are private to rooms
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.modules.artifacts
+    wr.modules.decisions
+    wr.modules.docs
+    wr.modules.tickets
+forbidden_modules =
+    wr.modules.rooms.core
+    wr.modules.rooms.database
+
+[importlinter:contract:protect-tickets-internals]
+name = Tickets core and database are private to tickets
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.modules.artifacts
+    wr.modules.decisions
+    wr.modules.docs
+    wr.modules.rooms
+forbidden_modules =
+    wr.modules.tickets.core
+    wr.modules.tickets.database

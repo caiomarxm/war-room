@@ -7,6 +7,7 @@ lint:
 	uv run ruff check src tests
 	uv run isort --check-only src tests
 	uv run black --check src tests
+	uv run lint-imports
 
 format:
 	uv run isort src tests

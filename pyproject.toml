@@ -6,18 +6,27 @@ build-backend = "hatchling.build"
 name = "war-room"
 version = "0.1.0"
 description = "SQLite FTS5 war-room CLI for AI agent workflows"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.10,<3",
+    "pydantic-settings>=2.7,<3",
+    "sqlmodel>=0.0.24,<1",
 ]
 
 [project.optional-dependencies]
 dev = [
     "black>=25.1.0",
+    "import-linter>=2.3.0",
     "isort>=6.0.0",
+    "pre-commit>=4.0.0",
     "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
     "ruff>=0.11.0",
 ]
+
+[project.scripts]
+wr = "wr.cli.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wr"]
@@ -43,3 +52,12 @@ ignore = ["B008"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.coverage.run]
+source = ["wr"]
+branch = true
+omit = ["tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true

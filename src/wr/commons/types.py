@@ -1,8 +1,72 @@
-"""Shared domain enums used when parsing notes and links."""
+"""Shared domain enums and cross-module Pydantic value objects."""
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from enum import StrEnum
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp formatted consistently for storage."""
+    return datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class TicketType(StrEnum):
+    """Supported work item categories ordered by default ready priority."""
+
+    GRILLING = "grilling"
+    IMPL = "impl"
+    PROTOTYPE = "prototype"
+    RESEARCH = "research"
+    CHART = "chart"
+
+
+TICKET_TYPE_PRIORITY: dict[TicketType, int] = {
+    TicketType.GRILLING: 0,
+    TicketType.IMPL: 1,
+    TicketType.PROTOTYPE: 2,
+    TicketType.RESEARCH: 3,
+    TicketType.CHART: 4,
+}
+
+
+class TicketStatus(StrEnum):
+    """Lifecycle states of a war-room ticket."""
+
+    OPEN = "open"
+    IN_PROGRESS = "in_progress"
+    CLOSED = "closed"
+    ARCHIVED = "archived"
+
+
+class TicketEdgeType(StrEnum):
+    """Directed relationship types between two tickets."""
+
+    BLOCKS = "blocks"
+    DISCOVERED_FROM = "discovered_from"
+
+
+class DecisionStatus(StrEnum):
+    """Lifecycle states of a recorded decision."""
+
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    ARCHIVED = "archived"
+
+
+class DocKind(StrEnum):
+    """Document categories stored in a war room."""
+
+    RESEARCH = "research"
+    NOTE = "note"
+    DESIGN = "design"
+
+
+class DocStatus(StrEnum):
+    """Lifecycle states of a document."""
+
+    ACTIVE = "active"
+    ARCHIVED = "archived"
 
 
 class EntityKind(StrEnum):
@@ -23,3 +87,42 @@ class LinkType(StrEnum):
     EVIDENCE = "evidence"
     SUPERSEDES = "supersedes"
     ARTIFACT = "artifact"
+
+
+class ArtifactKind(StrEnum):
+    """Storage category for tracked disk paths."""
+
+    ARTIFACT = "artifact"
+    PROTOTYPE = "prototype"
+
+
+class ArtifactStatus(StrEnum):
+    """Lifecycle states of a tracked artifact or prototype."""
+
+    ACTIVE = "active"
+    FROZEN = "frozen"
+    ARCHIVED = "archived"
+
+
+class SearchEntityKind(StrEnum):
+    """Target entity categories returned by knowledge search hits."""
+
+    SECTION = "section"
+    DECISION = "decision"
+
+
+class SearchResultKind(StrEnum):
+    """Fine-grained category label for a search hit or `--kind` filter."""
+
+    RESEARCH = "research"
+    NOTE = "note"
+    DESIGN = "design"
+    DECISION = "decision"
+
+
+class CleanseMode(StrEnum):
+    """Execution modes supported by `wr cleanse`."""
+
+    DRY_RUN = "dry_run"
+    APPLY = "apply"
+    PRUNE_PROTOTYPES = "prune_prototypes"
