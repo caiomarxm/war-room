@@ -3,6 +3,7 @@
 from wr.modules.docs.core.doc_service import DocService, doc_service
 from wr.modules.docs.core.models import (
     Doc,
+    DocArchiveResult,
     DocFullResult,
     DocOutlineResult,
     DocSectionResult,
@@ -19,6 +20,7 @@ from wr.modules.docs.core.models import (
 
 __all__ = [
     "Doc",
+    "DocArchiveResult",
     "DocFullResult",
     "DocOutlineResult",
     "DocSectionResult",

@@ -740,3 +740,165 @@ def test_inprocess_fog_out_room_and_required_room_flag(
         capsys=capsys,
     )
     assert code != 0 and "only valid for type `task`" in err
+
+
+def test_inprocess_ticket_list_reopen_unclaim_and_doc_archive(
+    wr_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise wr ticket list, reopen, unclaim, and wr doc archive including refusal paths."""
+    _invoke(["init", "verbs-room", "--destination", "Verbs"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
+
+    _invoke(
+        [
+            "ticket",
+            "add",
+            "-r",
+            "verbs-room",
+            "--id",
+            "gate",
+            "--title",
+            "Gate",
+            "--type",
+            "research",
+        ],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    _invoke(
+        [
+            "ticket",
+            "add",
+            "-r",
+            "verbs-room",
+            "--id",
+            "work",
+            "--title",
+            "Work",
+            "--type",
+            "impl",
+            "--blocked-by",
+            "gate",
+        ],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    _invoke(
+        [
+            "ticket",
+            "add",
+            "-r",
+            "verbs-room",
+            "--id",
+            "done",
+            "--title",
+            "Done",
+            "--type",
+            "impl",
+        ],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    _invoke(
+        ["ticket", "close", "done", "-r", "verbs-room", "--answer", "Finished"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    _invoke(
+        ["ticket", "claim", "work", "-r", "verbs-room", "--assignee", "agent-1"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+
+    code, out, _ = _invoke(
+        ["ticket", "list", "-r", "verbs-room"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0
+    assert "gate | research" in out
+    assert "work | impl" in out and "| gate |" in out
+    assert "done |" not in out
+
+    code, out, _ = _invoke(
+        ["ticket", "list", "-r", "verbs-room", "--all", "--json"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    payload = json.loads(out)
+    assert "tickets" in payload
+    assert any(row["public_id"] == "done" for row in payload["tickets"])
+
+    code, out, _ = _invoke(
+        ["ticket", "reopen", "done", "-r", "verbs-room", "--reason", "Follow-up"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "Reopened done" in out
+
+    code, _, err = _invoke(
+        ["ticket", "reopen", "gate", "-r", "verbs-room", "--reason", "Nope"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 1 and "Hint:" in err and "Only closed" in err
+
+    code, out, _ = _invoke(
+        ["ticket", "unclaim", "work", "-r", "verbs-room", "--reason", "Stalled"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "Unclaimed work" in out
+
+    code, _, err = _invoke(
+        ["ticket", "unclaim", "gate", "-r", "verbs-room"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 1 and "in_progress" in err
+
+    _invoke(
+        [
+            "doc",
+            "add",
+            "-r",
+            "verbs-room",
+            "--doc-id",
+            "note/x",
+            "--kind",
+            "note",
+            "--title",
+            "Note",
+            "--stdin",
+        ],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+        stdin_text="## Body\nNote.\n",
+    )
+    code, out, _ = _invoke(
+        ["doc", "archive", "-r", "verbs-room", "note/x"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "Archived doc note/x" in out
+    code, out, _ = _invoke(
+        ["doc", "archive", "-r", "verbs-room", "note/x"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "idempotent" in out

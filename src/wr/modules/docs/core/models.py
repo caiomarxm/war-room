@@ -55,6 +55,16 @@ class DocWriteResult(BaseModel):
     token_est: int = Field(description="Total estimated token size across sections.")
 
 
+class DocArchiveResult(BaseModel):
+    """Confirmation returned after archiving a document via `wr doc archive`."""
+
+    doc_id: str = Field(description="Document slug.")
+    kind: DocKind = Field(description="Document category.")
+    title: str = Field(description="Document title.")
+    status: DocStatus = Field(description="Document status ('archived').")
+    idempotent: bool = Field(default=False, description="True when the document was already archived.")
+
+
 class DocOutlineResult(BaseModel):
     """Document metadata paired with its ordered section outline."""
 

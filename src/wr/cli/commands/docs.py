@@ -16,12 +16,14 @@ from wr.commons.errors import NotFoundError, ValidationError
 from wr.commons.types import DocKind
 from wr.modules.decisions.public import DecisionReadResult
 from wr.modules.docs.public import (
+    DocArchiveResult,
     DocFullResult,
     DocOutlineResult,
     DocSectionResult,
     DocWriteResult,
     LinksResult,
     SearchResult,
+    doc_service,
 )
 from wr.modules.rooms.public import room_service
 from wr.modules.tickets.public import TicketReadResult
@@ -37,11 +39,11 @@ def register_doc_commands(
         "doc",
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Add or update sectioned Markdown documents indexed in SQLite FTS5.",
+        description="Add, update, or archive sectioned Markdown documents indexed in SQLite FTS5.",
         epilog=(
             "Examples:\n"
             '  cat notes.md | wr doc add -r alpha --doc-id research/01-fts --kind research --title "FTS5" --stdin\n'
-            "  wr doc update -r alpha --doc-id research/01-fts --file updated.md"
+            "  wr doc archive -r alpha research/01-fts"
         ),
     )
     doc_sub = p_doc.add_subparsers(dest="doc_cmd", metavar="<action>", required=True)
@@ -87,6 +89,19 @@ def register_doc_commands(
     p_doc_update.add_argument("--stdin", action="store_true", help="Read updated Markdown body from stdin.")
     p_doc_update.add_argument("--file", dest="file_path", default=None, help="Read updated body from a local file.")
     p_doc_update.set_defaults(handler=handle_doc_update)
+
+    p_doc_archive = doc_sub.add_parser(
+        "archive",
+        help="Mark a document archived (idempotent)",
+        parents=[shared],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Mark any document as archived (same flag cleanse uses); already archived is a no-op.",
+        epilog=(
+            "Examples:\n" "  wr doc archive -r alpha research/07-fts5\n" "  wr doc archive -r alpha design/v1 --json"
+        ),
+    )
+    p_doc_archive.add_argument("doc_id", help="Document slug to archive.")
+    p_doc_archive.set_defaults(handler=handle_doc_archive)
 
     p_search = subparsers.add_parser(
         "search",
@@ -154,6 +169,21 @@ def handle_doc_add(args: argparse.Namespace) -> int:
         args,
         result,
         human_text=_format_doc_write_human("Added", result),
+        command_key="default",
+        next_cmd=f"wr read {result.doc_id} --outline",
+    )
+
+
+def handle_doc_archive(args: argparse.Namespace) -> int:
+    """Handle `wr doc archive <doc-id>` by marking the document archived."""
+    result = run_with_room_session(
+        args,
+        lambda session, _t, _s: doc_service.archive_doc(session, args.doc_id),
+    )
+    return emit_command_output(
+        args,
+        result,
+        human_text=_format_doc_archive_human(result),
         command_key="default",
         next_cmd=f"wr read {result.doc_id} --outline",
     )
@@ -270,6 +300,12 @@ def _format_doc_write_human(verb: str, result: DocWriteResult) -> str:
         f"{verb} doc {result.doc_id} [{result.kind.value}] — "
         f"{result.section_count} section(s), {result.link_count} link(s), ~{result.token_est} tok"
     )
+
+
+def _format_doc_archive_human(result: DocArchiveResult) -> str:
+    """Format `wr doc archive` confirmation."""
+    suffix = " (already archived, idempotent)" if result.idempotent else ""
+    return f"Archived doc {result.doc_id} [{result.kind.value}]{suffix}: {result.title}"
 
 
 def _format_search_human(result: SearchResult) -> str:

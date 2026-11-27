@@ -27,7 +27,7 @@ Room & lifecycle:
   backup      Checkpoint WAL and write a verified backup copy of warroom.db
 
 Tickets & handoff:
-  ticket      Create (`add`), atomically claim (`claim`), or close (`close`) tickets
+  ticket      Create (`add`), claim (`claim`), list (`list`), reopen/unclaim, or close (`close`)
   ready       Priority-ordered unblocked open tickets (shows AFK/HITL mode per row)
 
 Fog & scope:
@@ -40,7 +40,7 @@ Decisions & grilling:
   grill       Build a compact HITL grilling context pack around a ticket
 
 Docs & retrieval:
-  doc         Add (`add`) or replace (`update`) sectioned Markdown docs in FTS5
+  doc         Add (`add`), replace (`update`), or archive (`archive`) sectioned Markdown docs
   search      Porter FTS5 BM25 + ID/path boost search across sections and decisions
   read        Read a doc (full, --outline, --section), ticket, or decision (D#)
   links       Show outbound and inbound cross-entity graph links (capped at 30)

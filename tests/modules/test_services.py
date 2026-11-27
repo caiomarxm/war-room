@@ -93,6 +93,64 @@ def test_ticket_lifecycle_edges_ready_priority_and_idempotency(db_session: Sessi
     assert blocked_impl.public_id in [t.public_id for t in ready_after.tickets]
 
 
+def test_ticket_list_reopen_unclaim_and_doc_archive(db_session: Session) -> None:
+    """Verify ticket list filters, reopen/unclaim rules, and idempotent doc archive."""
+    blocker = build_ticket(db_session, public_id="blocker", title="Blocker", ticket_type=TicketType.RESEARCH)
+    blocked = build_ticket(
+        db_session,
+        public_id="blocked-impl",
+        title="Blocked work",
+        ticket_type=TicketType.IMPL,
+        blocked_by=[blocker.public_id],
+    )
+    closed = build_ticket(db_session, public_id="done", title="Finished", ticket_type=TicketType.IMPL)
+    ticket_service.close_ticket(db_session, public_id=closed.public_id, answer="Shipped")
+    claimed = build_ticket(db_session, public_id="busy", title="Busy", ticket_type=TicketType.IMPL)
+    ticket_service.claim_ticket(db_session, public_id=claimed.public_id, assignee="agent-1")
+    build_doc(db_session, doc_id="note/old", kind=DocKind.NOTE, title="Old Note", body="## Body\nOld.\n")
+    db_session.commit()
+
+    active = ticket_service.list_tickets(db_session)
+    active_ids = {item.public_id for item in active.tickets}
+    assert active_ids == {blocker.public_id, blocked.public_id, claimed.public_id}
+    blocked_row = next(item for item in active.tickets if item.public_id == blocked.public_id)
+    assert blocked_row.blocked_by == [blocker.public_id]
+
+    all_tickets = ticket_service.list_tickets(db_session, include_all_statuses=True)
+    assert {item.public_id for item in all_tickets.tickets} >= {closed.public_id, blocker.public_id}
+
+    impl_only = ticket_service.list_tickets(db_session, type_filters=[TicketType.IMPL])
+    assert {item.public_id for item in impl_only.tickets} == {blocked.public_id, claimed.public_id}
+
+    reopened = ticket_service.reopen_ticket(db_session, public_id=closed.public_id, reason="More work")
+    assert reopened.status == TicketStatus.OPEN
+    full = ticket_service.require_ticket_by_public_id(db_session, closed.public_id)
+    assert full.assignee is None and full.closed_at is None
+    assert "Reopened" in full.answer and "More work" in full.answer
+
+    with pytest.raises(ConflictError):
+        ticket_service.reopen_ticket(db_session, public_id=blocker.public_id, reason="Nope")
+    ticket_service.close_ticket(db_session, public_id=closed.public_id, answer=full.answer)
+    ticket_service.mark_ticket_archived(db_session, public_id=closed.public_id)
+    with pytest.raises(ConflictError):
+        ticket_service.reopen_ticket(db_session, public_id=closed.public_id, reason="Nope")
+
+    with pytest.raises(ConflictError):
+        ticket_service.unclaim_ticket(db_session, public_id=blocker.public_id)
+    unclaimed = ticket_service.unclaim_ticket(db_session, public_id=claimed.public_id, reason="Stalled")
+    assert unclaimed.status == TicketStatus.OPEN
+    open_busy = ticket_service.require_ticket_by_public_id(db_session, claimed.public_id)
+    assert open_busy.assignee is None and "Unclaimed" in open_busy.answer
+
+    with pytest.raises(ConflictError):
+        ticket_service.unclaim_ticket(db_session, public_id=claimed.public_id)
+
+    archived = doc_service.archive_doc(db_session, "note/old")
+    assert archived.status == DocStatus.ARCHIVED and archived.idempotent is False
+    again = doc_service.archive_doc(db_session, "note/old")
+    assert again.idempotent is True
+
+
 def test_decisions_supersede_and_grill_pack(db_session: Session) -> None:
     """Verify monotonic D# IDs, supersede chains, and grill pack assembly."""
     build_ticket(

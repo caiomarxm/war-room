@@ -113,3 +113,39 @@ class ReadyTicketsResult(BaseModel):
     """Priority-ordered list of unblocked open tickets returned by `wr ready`."""
 
     tickets: list[TicketStub] = Field(default_factory=list, description="Unblocked open tickets in priority order.")
+
+
+class TicketListItem(BaseModel):
+    """One row in `wr ticket list` output."""
+
+    public_id: str = Field(description="Human-friendly ticket identifier.")
+    ticket_type: TicketType = Field(description="Ticket category.")
+    execution_mode: ExecutionMode | None = Field(default=None, description="AFK/HITL execution mode.")
+    status: TicketStatus = Field(description="Current ticket status.")
+    assignee: str | None = Field(default=None, description="Current assignee if claimed.")
+    blocked_by: list[str] = Field(default_factory=list, description="Public IDs of tickets blocking this ticket.")
+    title: str = Field(description="Ticket title.")
+
+
+class TicketListResult(BaseModel):
+    """Filtered ticket listing returned by `wr ticket list`."""
+
+    tickets: list[TicketListItem] = Field(default_factory=list, description="Tickets matching list filters.")
+
+
+class TicketReopenResult(BaseModel):
+    """Confirmation returned after reopening a closed ticket."""
+
+    public_id: str = Field(description="Reopened ticket public_id.")
+    title: str = Field(description="Ticket title.")
+    status: TicketStatus = Field(description="New status ('open').")
+    answer: str = Field(default="", description="Answer text including the reopen note.")
+
+
+class TicketUnclaimResult(BaseModel):
+    """Confirmation returned after unclaiming an in-progress ticket."""
+
+    public_id: str = Field(description="Unclaimed ticket public_id.")
+    title: str = Field(description="Ticket title.")
+    status: TicketStatus = Field(description="New status ('open').")
+    answer: str = Field(default="", description="Answer text, optionally including an unclaim note.")

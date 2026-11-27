@@ -9,8 +9,12 @@ from wr.modules.tickets.core.models import (
     TicketCreateInput,
     TicketCreateResult,
     TicketEdge,
+    TicketListItem,
+    TicketListResult,
     TicketReadResult,
+    TicketReopenResult,
     TicketStub,
+    TicketUnclaimResult,
 )
 from wr.modules.tickets.core.ticket_service import TicketService, ticket_service
 
@@ -23,8 +27,12 @@ __all__ = [
     "TicketCreateInput",
     "TicketCreateResult",
     "TicketEdge",
+    "TicketListItem",
+    "TicketListResult",
     "TicketReadResult",
+    "TicketReopenResult",
     "TicketService",
     "TicketStub",
+    "TicketUnclaimResult",
     "ticket_service",
 ]

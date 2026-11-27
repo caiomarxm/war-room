@@ -9,6 +9,7 @@ from wr.commons.markdown import extract_markdown_links, split_markdown_sections
 from wr.commons.types import DocKind, DocStatus, EntityKind, LinkType, utc_now_iso
 from wr.modules.docs.core.models import (
     Doc,
+    DocArchiveResult,
     DocFullResult,
     DocOutlineResult,
     DocSectionResult,
@@ -315,6 +316,27 @@ class DocService:
         row.updated_at = utc_now_iso()
         saved = doc_repository.save_row(session, row)
         return self._to_doc_model(saved)
+
+    def archive_doc(self: DocService, session: Session, doc_id: str) -> DocArchiveResult:
+        """Archive a document via `wr doc archive` (idempotent when already archived)."""
+        row = self._require_doc_row(session, doc_id)
+        if row.status == DocStatus.ARCHIVED.value:
+            doc = self._to_doc_model(row)
+            return DocArchiveResult(
+                doc_id=doc.doc_id,
+                kind=doc.kind,
+                title=doc.title,
+                status=doc.status,
+                idempotent=True,
+            )
+        doc = self.mark_doc_archived(session, doc_id)
+        return DocArchiveResult(
+            doc_id=doc.doc_id,
+            kind=doc.kind,
+            title=doc.title,
+            status=doc.status,
+            idempotent=False,
+        )
 
     def _rebuild_sections(self: DocService, session: Session, doc_id: str, body: str) -> list[SectionRow]:
         """Parse Markdown into sections and persist them, keeping FTS5 triggers in sync."""

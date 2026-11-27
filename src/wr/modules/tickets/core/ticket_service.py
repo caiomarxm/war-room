@@ -25,7 +25,11 @@ from wr.modules.tickets.core.models import (
     TicketCreateInput,
     TicketCreateResult,
     TicketEdge,
+    TicketListItem,
+    TicketListResult,
+    TicketReopenResult,
     TicketStub,
+    TicketUnclaimResult,
 )
 from wr.modules.tickets.database.tables import TicketRow
 from wr.modules.tickets.database.ticket_repository import ticket_repository
@@ -259,6 +263,110 @@ class TicketService:
             out_entry_id=out_entry_id,
         )
 
+    def list_tickets(
+        self: TicketService,
+        session: Session,
+        *,
+        include_all_statuses: bool = False,
+        status_filters: list[TicketStatus] | None = None,
+        type_filters: list[TicketType] | None = None,
+    ) -> TicketListResult:
+        """Return tickets filtered by status and type for `wr ticket list`."""
+        if status_filters:
+            statuses = status_filters
+        elif include_all_statuses:
+            statuses = list(TicketStatus)
+        else:
+            statuses = [TicketStatus.OPEN, TicketStatus.IN_PROGRESS]
+
+        rows = ticket_repository.list_tickets_by_statuses(session, statuses)
+        if type_filters:
+            allowed_types = {ticket_type.value for ticket_type in type_filters}
+            rows = [row for row in rows if row.ticket_type in allowed_types]
+
+        blocker_map = self._blocker_public_ids_by_ticket_id(session)
+        items = [
+            TicketListItem(
+                public_id=row.public_id,
+                title=row.title,
+                ticket_type=TicketType(row.ticket_type),
+                status=TicketStatus(row.status),
+                assignee=row.assignee,
+                execution_mode=execution_mode_for_type(TicketType(row.ticket_type), row.execution_mode),
+                blocked_by=blocker_map.get(int(row.id or 0), []),
+            )
+            for row in rows
+        ]
+        return TicketListResult(tickets=items)
+
+    def reopen_ticket(
+        self: TicketService,
+        session: Session,
+        *,
+        public_id: str,
+        reason: str,
+    ) -> TicketReopenResult:
+        """Reopen a `closed` ticket, clearing assignee metadata and appending a reopen note."""
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise ValidationError(
+                "Reopen reason cannot be empty.",
+                hint='Pass `--reason "Why this ticket is open again"` with `wr ticket reopen`.',
+            )
+
+        row = self._require_ticket_row(session, public_id)
+        if row.status == TicketStatus.ARCHIVED.value:
+            raise ConflictError(
+                f"Ticket '{row.public_id}' is archived and cannot be reopened.",
+                hint="Archived tickets are historical; create a new ticket instead.",
+            )
+        if row.status != TicketStatus.CLOSED.value:
+            raise ConflictError(
+                f"Ticket '{row.public_id}' cannot be reopened (status='{row.status}').",
+                hint="Only closed tickets can be reopened.",
+            )
+
+        row.status = TicketStatus.OPEN.value
+        row.assignee = None
+        row.claimed_at = None
+        row.closed_at = None
+        row.answer = self._append_ticket_lifecycle_note(row.answer, label="Reopened", reason=clean_reason)
+        saved = ticket_repository.save_row(session, row)
+        return TicketReopenResult(
+            public_id=saved.public_id,
+            title=saved.title,
+            status=TicketStatus(saved.status),
+            answer=saved.answer,
+        )
+
+    def unclaim_ticket(
+        self: TicketService,
+        session: Session,
+        *,
+        public_id: str,
+        reason: str | None = None,
+    ) -> TicketUnclaimResult:
+        """Return an `in_progress` ticket to `open`, clearing assignee metadata."""
+        row = self._require_ticket_row(session, public_id)
+        if row.status != TicketStatus.IN_PROGRESS.value:
+            raise ConflictError(
+                f"Ticket '{row.public_id}' cannot be unclaimed (status='{row.status}').",
+                hint="Only in_progress tickets can be unclaimed.",
+            )
+
+        row.status = TicketStatus.OPEN.value
+        row.assignee = None
+        row.claimed_at = None
+        if reason and reason.strip():
+            row.answer = self._append_ticket_lifecycle_note(row.answer, label="Unclaimed", reason=reason.strip())
+        saved = ticket_repository.save_row(session, row)
+        return TicketUnclaimResult(
+            public_id=saved.public_id,
+            title=saved.title,
+            status=TicketStatus(saved.status),
+            answer=saved.answer,
+        )
+
     def find_unblocked_ready_tickets(self: TicketService, session: Session) -> ReadyTicketsResult:
         """Return all unblocked `open` tickets ordered strictly by workflow type priority."""
         rows = ticket_repository.find_open_unblocked_tickets(session)
@@ -360,6 +468,30 @@ class TicketService:
                 hint="Run `wr ready` or `wr resume` to inspect existing tickets.",
             )
         return row
+
+    def _blocker_public_ids_by_ticket_id(self: TicketService, session: Session) -> dict[int, list[str]]:
+        """Map each ticket id to the ordered public_ids of tickets that block it."""
+        rows = ticket_repository.list_all_tickets(session)
+        id_to_public = {int(row.id): row.public_id for row in rows if row.id is not None}
+        blockers: dict[int, list[str]] = {}
+        for edge in ticket_repository.list_all_edges(session):
+            if edge.edge_type != TicketEdgeType.BLOCKS.value:
+                continue
+            blocked_id = edge.to_ticket_id
+            blocker_public = id_to_public.get(edge.from_ticket_id)
+            if blocker_public is None:
+                continue
+            blockers.setdefault(blocked_id, []).append(blocker_public)
+        return blockers
+
+    @staticmethod
+    def _append_ticket_lifecycle_note(answer: str, *, label: str, reason: str) -> str:
+        """Append a dated lifecycle note (`Reopened` / `Unclaimed`) to an existing answer string."""
+        today = utc_now_iso()[:10]
+        line = f"{label} {today}: {reason}"
+        if answer.strip():
+            return f"{answer.rstrip()}\n{line}"
+        return line
 
     @staticmethod
     def _to_model(row: TicketRow) -> Ticket:
