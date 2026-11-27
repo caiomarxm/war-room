@@ -190,27 +190,45 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(
     )
     assert code == 0
 
-    code, out, _ = _invoke(
-        ["ticket", "list", "-r", "list-spec", "--all", "--status", "archived"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    assert "archived-one | research" in out
+    expected_active_count = 48  # 45 bulk + gate + scoped + task-hitl (open or in_progress)
 
-    code, out, _ = _invoke(
+    code, default_out, _ = _invoke(
         ["ticket", "list", "-r", "list-spec"],
         wr_home=wr_home,
         monkeypatch=monkeypatch,
         capsys=capsys,
     )
     assert code == 0
-    claimed_row = next(line for line in out.splitlines() if line.startswith("task-hitl |"))
+    assert "archived-one |" not in default_out
+    assert len([line for line in default_out.splitlines() if line.strip()]) == expected_active_count
+
+    code, all_out, _ = _invoke(
+        ["ticket", "list", "-r", "list-spec", "--all"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0
+    archived_row = next(line for line in all_out.splitlines() if line.startswith("archived-one |"))
+    assert archived_row.endswith("| Archived")
+    assert " | archived | " in archived_row
+    assert len([line for line in all_out.splitlines() if line.strip()]) > expected_active_count
+
+    code, out, _ = _invoke(
+        ["ticket", "list", "-r", "list-spec", "--status", "archived"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0
+    assert "archived-one | research" in out
+    assert "bulk-00 |" not in out
+
+    claimed_row = next(line for line in default_out.splitlines() if line.startswith("task-hitl |"))
     assert claimed_row == "task-hitl | task | hitl | in_progress | caio | - | Task row"
-    scoped_row = next(line for line in out.splitlines() if line.startswith("scoped |"))
+    scoped_row = next(line for line in default_out.splitlines() if line.startswith("scoped |"))
     assert scoped_row == "scoped | impl | afk | open | - | gate | Scoped impl"
-    for line in out.splitlines():
+    for line in default_out.splitlines():
         if line.startswith("bulk-"):
             assert _LIST_ROW_RE.match(line)
 
@@ -221,9 +239,10 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(
         capsys=capsys,
     )
     payload = json.loads(out)
-    assert "tickets" in payload
     assert payload.get("truncated") is True
     assert "next_cmd" in payload
+    capped_count = len(payload["tickets"])
+    assert capped_count < expected_active_count
 
     code, out, _ = _invoke(
         ["ticket", "list", "-r", "list-spec", "--json", "--full"],
@@ -233,7 +252,8 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(
     )
     full_payload = json.loads(out)
     assert full_payload.get("truncated") is not True
-    assert len(full_payload["tickets"]) >= 45
+    assert len(full_payload["tickets"]) == expected_active_count
+    assert capped_count < len(full_payload["tickets"])
 
 
 def test_d19_reopen_refuses_in_progress_via_cli(
@@ -286,6 +306,8 @@ def test_d19_reopen_answer_claimed_at_and_linked_records(
     )
     assert closed.decision is not None
     decision_id = closed.decision.decision_id
+    before_decision = decision_service.get_decision_by_id(db_session, decision_id)
+    assert before_decision is not None
 
     mid = ticket_service.require_ticket_by_public_id(db_session, ticket.public_id)
     assert mid.claimed_at == _FROZEN_ISO
@@ -302,6 +324,8 @@ def test_d19_reopen_answer_claimed_at_and_linked_records(
     assert decision is not None
     assert decision.status == DecisionStatus.ACTIVE
     assert decision.source_ticket_id == after.id
+    assert decision.summary == before_decision.summary
+    assert decision.detail == before_decision.detail
 
     in_prog = build_ticket(db_session, public_id="live", title="Live", ticket_type=TicketType.IMPL)
     ticket_service.claim_ticket(db_session, public_id=in_prog.public_id, assignee="agent-2")
@@ -344,6 +368,50 @@ def test_d20_unclaim_note_claimed_at_and_no_reason(
     ticket_service.claim_ticket(db_session, public_id=ticket.public_id, assignee="owner-b")
     with_note = ticket_service.unclaim_ticket(db_session, public_id=ticket.public_id, reason="Stalled agent")
     assert with_note.answer == f"Unclaimed {_FROZEN_DAY}: Stalled agent"
+
+
+def test_d20_unclaim_succeeds_under_different_cli_user(
+    wr_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """D20: unclaim clears assignee even when a different USER invokes the CLI (no ownership check)."""
+    _invoke(
+        ["init", "unclaim-spec", "--destination", "Unclaim"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
+    )
+    _invoke(
+        ["ticket", "add", "-r", "unclaim-spec", "--id", "held", "--title", "Held", "--type", "impl"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    _invoke(
+        ["ticket", "claim", "held", "-r", "unclaim-spec", "--assignee", "owner-a"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+
+    monkeypatch.setenv("USER", "owner-b")
+    code, out, _ = _invoke(
+        ["ticket", "unclaim", "held", "-r", "unclaim-spec"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "Unclaimed held" in out
+
+    code, out, _ = _invoke(
+        ["read", "held", "-r", "unclaim-spec", "--json"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0
+    ticket_payload = json.loads(out)["ticket"]
+    assert ticket_payload["status"] == "open"
+    assert ticket_payload.get("assignee") is None
+    assert ticket_payload.get("claimed_at") is None
 
 
 def test_d21_design_archive_search_export_and_read(
