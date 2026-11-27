@@ -9,7 +9,6 @@ from sqlmodel import Session
 
 from tests.builders import build_artifact, build_decision, build_doc, build_ticket
 from wr.commons.errors import (
-    AmbiguousRoomError,
     ConflictError,
     NotFoundError,
     ProtectedEntityError,
@@ -21,6 +20,8 @@ from wr.commons.types import (
     DocKind,
     DocStatus,
     EntityKind,
+    ExecutionMode,
+    FogResolutionKind,
     TicketStatus,
     TicketType,
 )
@@ -28,6 +29,8 @@ from wr.database.meta_repository import meta_repository
 from wr.modules.artifacts.public import ArtifactCreateInput, artifact_service
 from wr.modules.decisions.public import DecisionReadResult, decision_service
 from wr.modules.docs.public import DocFullResult, DocOutlineResult, DocSectionResult, doc_service
+from wr.modules.fog.public import fog_service
+from wr.modules.out.public import out_service
 from wr.modules.rooms.public import cleanse_service, room_service
 from wr.modules.tickets.public import TicketReadResult, ticket_service
 from wr.settings import WarRoomSettings
@@ -35,7 +38,12 @@ from wr.settings import WarRoomSettings
 
 def test_ticket_lifecycle_edges_ready_priority_and_idempotency(db_session: Session) -> None:
     """Verify ticket creation, dependency blocking, priority ordering, atomic claim, and idempotent close."""
-    chart = build_ticket(db_session, title="Chart scope", ticket_type=TicketType.CHART)
+    task = build_ticket(
+        db_session,
+        title="Task scope",
+        ticket_type=TicketType.TASK,
+        execution_mode=ExecutionMode.AFK,  # type: ignore[call-arg]
+    )
     research = build_ticket(db_session, title="Research WAL", ticket_type=TicketType.RESEARCH)
     proto = build_ticket(db_session, title="Build bench", ticket_type=TicketType.PROTOTYPE)
     impl_open = build_ticket(db_session, title="Implement parser", ticket_type=TicketType.IMPL)
@@ -46,7 +54,7 @@ def test_ticket_lifecycle_edges_ready_priority_and_idempotency(db_session: Sessi
         title="Ship feature",
         ticket_type=TicketType.IMPL,
         blocked_by=[research.public_id],
-        discovered_from=chart.public_id,
+        discovered_from=task.public_id,
     )
     db_session.commit()
 
@@ -58,7 +66,7 @@ def test_ticket_lifecycle_edges_ready_priority_and_idempotency(db_session: Sessi
         impl_open.public_id,
         proto.public_id,
         research.public_id,
-        chart.public_id,
+        task.public_id,
     ]
 
     claimed = ticket_service.claim_ticket(db_session, public_id=research.public_id, assignee="agent-1")
@@ -408,28 +416,90 @@ def test_build_resume_pack_respects_caps_and_full_flag(db_session: Session) -> N
     assert len(full_pack.phase_history) == 10
 
 
+def test_fog_out_room_notes_and_ticket_close_extras(db_session: Session) -> None:
+    """Fog resolve paths, out list, room notes/destination, task mode, and close --decide/--out."""
+    fog = fog_service.add_fog(db_session, text="Which hook fires first?")
+    assert fog.id == "F1"
+
+    with pytest.raises(ValidationError):
+        fog_service.resolve_fog(db_session, fog_id="F1")
+    with pytest.raises(ValidationError):
+        fog_service.resolve_fog(db_session, fog_id="F1", drop_why="N/A", out_why="Because")
+
+    out = out_service.add_out(db_session, what="Company memory", why="Stay local")
+    assert out.id == "O1"
+
+    ticket = build_ticket(
+        db_session,
+        title="Hooks task",
+        ticket_type=TicketType.TASK,
+        execution_mode=ExecutionMode.AFK,
+        source_fog_id="F1",
+    )
+    fog_service.resolve_fog(db_session, fog_id="F1", ticket_public_ids=[ticket.public_id])
+    shown = fog_service.get_fog(db_session, "F1")
+    assert shown.status.value == "resolved"
+    assert shown.resolution_kind == FogResolutionKind.TICKET
+
+    with pytest.raises(ValidationError):
+        build_ticket(db_session, title="Needs mode", ticket_type=TicketType.TASK)
+    with pytest.raises(ValidationError):
+        build_ticket(
+            db_session,
+            title="Bad mode flag",
+            ticket_type=TicketType.RESEARCH,
+            execution_mode=ExecutionMode.AFK,
+        )
+
+    close_ticket = build_ticket(db_session, title="Close me", ticket_type=TicketType.IMPL)
+    closed = ticket_service.close_ticket(
+        db_session,
+        public_id=close_ticket.public_id,
+        answer="Done",
+        decide_summary="Ship it",
+    )
+    assert closed.decision is not None
+    assert closed.decision.decision_id == "D1"
+
+    scoped = build_ticket(db_session, title="Scoped away", ticket_type=TicketType.RESEARCH)
+    closed_out = ticket_service.close_ticket(
+        db_session,
+        public_id=scoped.public_id,
+        out_why="Past destination",
+    )
+    assert closed_out.out_entry_id == "O2"
+
+    room_service.set_room_notes(db_session, notes="Brief notes.")
+    room_service.set_room_destination(db_session, destination="New destination")
+    show = room_service.get_room_show(db_session)
+    assert show.room.notes == "Brief notes."
+    assert show.room.destination == "New destination"
+    assert len(show.destination_history) >= 1
+
+
+def test_backfill_destination_history_is_idempotent(db_session: Session) -> None:
+    """Backfill never duplicates rows (may already be seeded by `ensure_database_ready`)."""
+    assert room_service.backfill_destination_history(db_session) is False
+
+
 def test_room_init_multi_room_resolution_and_export(wr_settings: WarRoomSettings) -> None:
-    """Verify room init idempotency, multi-room fail-fast, cwd auto-detect, and design export."""
+    """Verify room init idempotency, required -r slug, and design export."""
     init_a = room_service.init_room(wr_settings, slug="alpha", destination="Room A")
     assert init_a.already_existed is False
     init_a_again = room_service.init_room(wr_settings, slug="alpha")
     assert init_a_again.already_existed is True
     assert init_a_again.warning is not None
 
-    # Single room auto-resolves when only one room exists
-    single_target = room_service.resolve_room_target(wr_settings, cwd=wr_settings.wr_home)
-    assert single_target.slug == "alpha"
+    with pytest.raises(ValidationError) as missing_room:
+        room_service.resolve_room_target(wr_settings)
+    assert "`-r <slug>`" in (missing_room.value.hint or "")
 
-    # Adding second room triggers fail-fast ambiguity at root
     room_service.init_room(wr_settings, slug="beta", destination="Room B")
-    with pytest.raises(AmbiguousRoomError) as exc_info:
-        room_service.resolve_room_target(wr_settings, cwd=wr_settings.wr_home)
-    assert "alpha" in exc_info.value.message and "beta" in exc_info.value.message
+    with pytest.raises(ValidationError):
+        room_service.resolve_room_target(wr_settings)
 
-    # Explicit flag, cwd inside room, and missing room error
     assert room_service.resolve_room_target(wr_settings, explicit_room="beta").slug == "beta"
-    nested_dir = wr_settings.room_dir("alpha") / "prototypes"
-    assert room_service.resolve_room_target(wr_settings, cwd=nested_dir).slug == "alpha"
+    single_target = room_service.resolve_room_target(wr_settings, explicit_room="alpha")
     with pytest.raises(NotFoundError):
         room_service.resolve_room_target(wr_settings, explicit_room="missing")
 

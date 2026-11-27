@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from wr.commons.types import EntityKind, TicketEdgeType, TicketStatus, TicketType
+from wr.commons.types import EntityKind, ExecutionMode, TicketEdgeType, TicketStatus, TicketType
 
 
 class Ticket(BaseModel):
@@ -22,6 +22,8 @@ class Ticket(BaseModel):
     created_at: str = Field(description="UTC creation timestamp.")
     closed_at: str | None = Field(default=None, description="UTC timestamp when the ticket was closed.")
     token_budget_hint: int | None = Field(default=None, description="Optional orchestrator token hint.")
+    execution_mode: ExecutionMode | None = Field(default=None, description="AFK/HITL execution mode.")
+    source_fog_id: str | None = Field(default=None, description="Originating fog id when set.")
 
 
 class TicketStub(BaseModel):
@@ -32,6 +34,7 @@ class TicketStub(BaseModel):
     ticket_type: TicketType = Field(description="Ticket category.")
     status: TicketStatus = Field(description="Current ticket status.")
     assignee: str | None = Field(default=None, description="Current assignee if claimed.")
+    execution_mode: ExecutionMode | None = Field(default=None, description="AFK/HITL execution mode.")
 
 
 class TicketEdge(BaseModel):
@@ -53,6 +56,8 @@ class TicketCreateInput(BaseModel):
     blocked_by: list[str] = Field(default_factory=list, description="Public IDs of tickets blocking this ticket.")
     discovered_from: str | None = Field(default=None, description="Optional parent ticket public_id.")
     token_budget_hint: int | None = Field(default=None, description="Optional orchestrator token hint.")
+    execution_mode: ExecutionMode | None = Field(default=None, description="Required for task tickets.")
+    source_fog_id: str | None = Field(default=None, description="Optional fog id (`--from-fog`).")
 
 
 class TicketCreateResult(BaseModel):
@@ -77,6 +82,13 @@ class TicketClaimResult(BaseModel):
     question: str = Field(default="", description="Ticket question to guide execution.")
 
 
+class TicketCloseDecisionResult(BaseModel):
+    """Optional decision created during ticket close."""
+
+    decision_id: str = Field(description="New D# id.")
+    summary: str = Field(description="Decision summary.")
+
+
 class TicketCloseResult(BaseModel):
     """Confirmation returned after closing a ticket."""
 
@@ -86,6 +98,8 @@ class TicketCloseResult(BaseModel):
     closed_at: str = Field(description="UTC closure timestamp.")
     answer: str = Field(default="", description="Recorded answer text.")
     idempotent: bool = Field(default=False, description="True if already closed with identical answer.")
+    decision: TicketCloseDecisionResult | None = Field(default=None, description="Decision created via --decide.")
+    out_entry_id: str | None = Field(default=None, description="Out-of-scope entry id when closed with --out.")
 
 
 class TicketReadResult(BaseModel):

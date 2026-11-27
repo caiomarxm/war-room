@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlmodel import Session, desc, select
 
 from wr.database.repository import BaseRepository
-from wr.modules.rooms.database.tables import PhaseHistoryRow, RoomRow
+from wr.modules.rooms.database.tables import DestinationHistoryRow, PhaseHistoryRow, RoomRow
 
 
 class RoomRepository(BaseRepository[RoomRow]):
@@ -43,6 +43,25 @@ class RoomRepository(BaseRepository[RoomRow]):
         statement = select(PhaseHistoryRow).order_by(desc(PhaseHistoryRow.id))
         if limit is not None:
             statement = statement.limit(limit)
+        return list(session.exec(statement).all())
+
+    def append_destination(
+        self: RoomRepository,
+        session: Session,
+        *,
+        destination: str,
+        set_at: str,
+    ) -> DestinationHistoryRow:
+        """Append a destination change row to `destination_history`."""
+        row = DestinationHistoryRow(destination=destination, set_at=set_at)
+        session.add(row)
+        session.flush()
+        session.refresh(row)
+        return row
+
+    def list_destination_history(self: RoomRepository, session: Session) -> list[DestinationHistoryRow]:
+        """Return destination history ordered oldest-first."""
+        statement = select(DestinationHistoryRow).order_by(DestinationHistoryRow.id)
         return list(session.exec(statement).all())
 
 

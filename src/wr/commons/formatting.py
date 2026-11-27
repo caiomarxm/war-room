@@ -39,6 +39,10 @@ _TRIMMABLE_LIST_KEYS: tuple[str, ...] = (
     "pruned_paths",
     "frontier",
     "rooms",
+    "open_fog",
+    "entries",
+    "items",
+    "destination_history",
 )
 
 # Order in which verbose string fields are shortened if list trimming alone is not enough.

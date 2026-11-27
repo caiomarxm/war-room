@@ -43,7 +43,48 @@ def register_room_commands(
     )
     p_init.add_argument("slug", help="Unique directory slug for the war room.")
     p_init.add_argument("--destination", default="", help="High-level destination or objective.")
+    p_init.add_argument("--notes", default="", help="Standing room notes (stored on room row).")
     p_init.set_defaults(handler=handle_init)
+
+    p_room = subparsers.add_parser(
+        "room",
+        parents=[shared],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Room metadata: notes, destination history, and show.",
+        epilog=(
+            "Examples:\n"
+            '  wr room notes -r alpha "Plain English, brief."\n'
+            '  wr room destination -r alpha "Ship wr v2"\n'
+            "  wr room show -r alpha"
+        ),
+    )
+    room_sub = p_room.add_subparsers(dest="room_cmd", metavar="<action>", required=True)
+    p_room_notes = room_sub.add_parser(
+        "notes",
+        help="Replace standing room notes",
+        parents=[shared],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=('Examples:\n  wr room notes -r alpha "Plain English, brief, evidence over opinion."'),
+    )
+    p_room_notes.add_argument("text", help="Notes text.")
+    p_room_notes.set_defaults(handler=handle_room_notes)
+    p_room_dest = room_sub.add_parser(
+        "destination",
+        help="Set destination and keep history",
+        parents=[shared],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=('Examples:\n  wr room destination -r alpha "Ship wr CLI v1"'),
+    )
+    p_room_dest.add_argument("destination", help="New destination text.")
+    p_room_dest.set_defaults(handler=handle_room_destination)
+    p_room_show = room_sub.add_parser(
+        "show",
+        help="Show room metadata and destination history",
+        parents=[shared],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n  wr room show -r alpha\n  wr room show -r alpha --json",
+    )
+    p_room_show.set_defaults(handler=handle_room_show)
 
     p_list = subparsers.add_parser(
         "list",
@@ -153,7 +194,12 @@ def register_room_commands(
 def handle_init(args: argparse.Namespace) -> int:
     """Handle `wr init <slug>` by delegating to `room_service.init_room`."""
     settings = WarRoomSettings.from_env()
-    result = room_service.init_room(settings, slug=args.slug, destination=args.destination)
+    result = room_service.init_room(
+        settings,
+        slug=args.slug,
+        destination=args.destination,
+        notes=getattr(args, "notes", "") or "",
+    )
     if result.warning and not use_json_output(args):
         print(f"Warning: {result.warning}", file=sys.stderr)
     return emit_command_output(
@@ -162,6 +208,52 @@ def handle_init(args: argparse.Namespace) -> int:
         human_text=_format_init_human(result),
         command_key="default",
         next_cmd=f"wr resume -r {result.room.slug} --json",
+    )
+
+
+def handle_room_notes(args: argparse.Namespace) -> int:
+    """Handle `wr room notes`."""
+    room = run_with_room_session(args, lambda session, _t, _s: room_service.set_room_notes(session, notes=args.text))
+    return emit_command_output(
+        args,
+        room,
+        human_text=f"Updated notes for '{room.slug}' ({len(room.notes)} chars)",
+        command_key="default",
+        next_cmd=f"wr resume -r {room.slug}",
+    )
+
+
+def handle_room_destination(args: argparse.Namespace) -> int:
+    """Handle `wr room destination`."""
+    room = run_with_room_session(
+        args,
+        lambda session, _t, _s: room_service.set_room_destination(session, destination=args.destination),
+    )
+    return emit_command_output(
+        args,
+        room,
+        human_text=f"Destination set for '{room.slug}': {room.destination}",
+        command_key="default",
+        next_cmd=f"wr room show -r {room.slug}",
+    )
+
+
+def handle_room_show(args: argparse.Namespace) -> int:
+    """Handle `wr room show`."""
+    result = run_with_room_session(args, lambda session, _t, _s: room_service.get_room_show(session))
+    hist = ", ".join(f"{item.destination} ({item.set_at})" for item in result.destination_history)
+    human = (
+        f"Room {result.room.slug}\n"
+        f"Destination: {result.room.destination}\n"
+        f"Notes: {len(result.room.notes)} chars\n"
+        f"History: {hist or '(none)'}"
+    )
+    return emit_command_output(
+        args,
+        result,
+        human_text=human,
+        command_key="default",
+        next_cmd=f"wr resume -r {result.room.slug}",
     )
 
 
@@ -340,6 +432,13 @@ def _format_resume_human(payload: ResumePayload) -> str:
     if payload.active_decisions:
         dec_list = ", ".join(f"{dec.id}: {dec.summary}" for dec in payload.active_decisions[:5])
         lines.append(f"Decisions ({len(payload.active_decisions)}): {dec_list}")
+    if payload.notes.strip():
+        lines.append(f"Notes: {payload.notes.strip()[:120]}{'...' if len(payload.notes.strip()) > 120 else ''}")
+    if payload.open_fog:
+        fog_line = "; ".join(f"{stub.id}: {stub.text[:60]}" for stub in payload.open_fog[:4])
+        lines.append(f"Fog open ({len(payload.open_fog)}): {fog_line}")
+    if payload.out_of_scope_count:
+        lines.append(f"Out of scope: {payload.out_of_scope_count} (wr out list -r {payload.slug})")
     return "\n".join(lines)
 
 

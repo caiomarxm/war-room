@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from wr.commons.types import CleanseMode, EntityKind
 from wr.modules.decisions.public import Decision, DecisionStub
+from wr.modules.fog.public import FogStub
 from wr.modules.tickets.public import TicketStub
 
 
@@ -19,6 +20,7 @@ class Room(BaseModel):
     frontier: str = Field(default="", description="Current frontier notes (newline-delimited bullets).")
     phase: str = Field(default="explore", description="Current workflow phase name.")
     goal: str = Field(default="", description="Current active phase goal.")
+    notes: str = Field(default="", description="Standing room notes (not a doc).")
     created_at: str = Field(description="UTC creation timestamp.")
     updated_at: str = Field(description="UTC last update timestamp.")
 
@@ -89,11 +91,30 @@ class PhaseHistoryResult(BaseModel):
     transitions: list[PhaseTransition] = Field(default_factory=list, description="Recent transitions newest-first.")
 
 
+class DestinationEntry(BaseModel):
+    """A single recorded destination value from history."""
+
+    id: int = Field(description="History row id.")
+    destination: str = Field(description="Destination text at that point in time.")
+    set_at: str = Field(description="UTC timestamp when recorded.")
+
+
+class RoomShowResult(BaseModel):
+    """Room metadata plus destination history for `wr room show`."""
+
+    room: Room = Field(description="Current room fields.")
+    destination_history: list[DestinationEntry] = Field(
+        default_factory=list,
+        description="Chronological destination history.",
+    )
+
+
 class ResumePayload(BaseModel):
     """Cold-start orientation snapshot returned by `wr resume` (capped at 600 tokens)."""
 
     slug: str = Field(description="Room slug.")
     destination: str = Field(default="", description="Room destination.")
+    notes: str = Field(default="", description="Standing room notes.")
     phase: str = Field(description="Current phase.")
     goal: str = Field(default="", description="Current phase goal.")
     frontier: list[str] = Field(default_factory=list, description="Up to 8 concise frontier bullets.")
@@ -111,6 +132,8 @@ class ResumePayload(BaseModel):
         default=None,
         description="Highest-priority unblocked open ticket from `wr ready` logic.",
     )
+    open_fog: list[FogStub] = Field(default_factory=list, description="Open fog items (capped unless --full).")
+    out_of_scope_count: int = Field(default=0, description="Count of out-of-scope entries.")
 
 
 class CleanseCandidate(BaseModel):

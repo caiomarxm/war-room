@@ -16,6 +16,7 @@ class RoomRow(SQLModel, table=True):
     frontier: str = Field(default="", nullable=False)
     phase: str = Field(default="explore", nullable=False)
     goal: str = Field(default="", nullable=False)
+    notes: str = Field(default="", nullable=False)
     created_at: str = Field(
         default="",
         nullable=False,
@@ -37,6 +38,20 @@ class PhaseHistoryRow(SQLModel, table=True):
     phase: str = Field(nullable=False)
     goal: str = Field(default="", nullable=False)
     note: str = Field(default="", nullable=False)
+    set_at: str = Field(
+        default="",
+        nullable=False,
+        sa_column_kwargs={"server_default": text("(datetime('now'))")},
+    )
+
+
+class DestinationHistoryRow(SQLModel, table=True):
+    """Chronological destination changes for a war room (`destination_history`)."""
+
+    __tablename__ = "destination_history"
+
+    id: int | None = Field(default=None, primary_key=True)
+    destination: str = Field(nullable=False)
     set_at: str = Field(
         default="",
         nullable=False,

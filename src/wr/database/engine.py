@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine
 
 from wr.commons.errors import StorageError
 
@@ -85,6 +85,8 @@ def _register_all_tables() -> None:
     import wr.modules.artifacts.database.tables  # noqa: F401
     import wr.modules.decisions.database.tables  # noqa: F401
     import wr.modules.docs.database.tables  # noqa: F401
+    import wr.modules.fog.database.tables  # noqa: F401
+    import wr.modules.out.database.tables  # noqa: F401
     import wr.modules.rooms.database.tables  # noqa: F401
     import wr.modules.tickets.database.tables  # noqa: F401
 
@@ -125,6 +127,19 @@ def initialize_schema(engine: Engine) -> None:
     with engine.begin() as connection:
         for statement in _FTS5_AND_TRIGGER_STATEMENTS:
             connection.execute(text(statement))
+
+
+def ensure_database_ready(engine: Engine) -> None:
+    """Create schema if needed and apply idempotent migrations."""
+    initialize_schema(engine)
+    from wr.database.migrations import run_pending_migrations
+
+    run_pending_migrations(engine)
+    with Session(engine) as session:
+        from wr.modules.rooms.public import room_service
+
+        if room_service.backfill_destination_history(session):
+            session.commit()
 
 
 def checkpoint_and_copy_database(source_db: Path, destination_db: Path) -> Path:

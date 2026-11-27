@@ -151,7 +151,10 @@ def test_init_schema_wal_fts5_indexes_and_multi_room_cli(wr_home: Path) -> None:
         run_wr(["ticket", "add", "-r", "alpha", "--title", "Task 1", "--type", "impl"], wr_home=wr_home).returncode == 0
     )
     assert (
-        run_wr(["ticket", "add", "-r", "alpha", "--title", "Task 2", "--type", "chart"], wr_home=wr_home).returncode
+        run_wr(
+            ["ticket", "add", "-r", "alpha", "--title", "Task 2", "--type", "task", "--mode", "afk"],
+            wr_home=wr_home,
+        ).returncode
         == 0
     )
     assert (
@@ -171,18 +174,12 @@ def test_init_schema_wal_fts5_indexes_and_multi_room_cli(wr_home: Path) -> None:
     )
     assert "beta" in list_lines[1] and "explore" in list_lines[1] and "open=1" in list_lines[1]
 
-    # Targeting via -r, --room, WR_ROOM, and nested cwd
+    # Targeting requires explicit -r / --room
     assert json.loads(run_wr(["resume", "-r", "alpha", "--json"], wr_home=wr_home).stdout)["slug"] == "alpha"
     assert json.loads(run_wr(["resume", "--room", "beta", "--json"], wr_home=wr_home).stdout)["slug"] == "beta"
-    env_res = run_wr(["resume", "--json"], wr_home=wr_home, extra_env={"WR_ROOM": "beta"}, unset_wr_room=False)
-    assert json.loads(env_res.stdout)["slug"] == "beta"
-    cwd_res = run_wr(["resume", "--json"], wr_home=wr_home, cwd=room_dir / "prototypes")
-    assert json.loads(cwd_res.stdout)["slug"] == "alpha"
-
-    # Ambiguous root fails fast listing both slugs
-    ambig = run_wr(["resume"], wr_home=wr_home, cwd=wr_home)
-    assert ambig.returncode != 0
-    assert "alpha" in ambig.stderr and "beta" in ambig.stderr and "-r" in ambig.stderr
+    missing = run_wr(["resume", "--json"], wr_home=wr_home, cwd=wr_home)
+    assert missing.returncode != 0
+    assert "alpha" in missing.stderr and "beta" in missing.stderr and "-r" in missing.stderr
 
     # Unknown room fails clearly
     unknown = run_wr(["resume", "-r", "does-not-exist"], wr_home=wr_home)

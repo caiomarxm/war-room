@@ -6,6 +6,7 @@ from sqlmodel import Session
 
 from wr.commons.errors import ConflictError, NotFoundError, ValidationError
 from wr.commons.markdown import allocate_unique_slug, compute_text_hash
+from wr.commons.ticket_modes import execution_mode_for_type, resolve_execution_mode
 from wr.commons.types import (
     TICKET_TYPE_PRIORITY,
     EntityKind,
@@ -19,6 +20,7 @@ from wr.modules.tickets.core.models import (
     ReadyTicketsResult,
     Ticket,
     TicketClaimResult,
+    TicketCloseDecisionResult,
     TicketCloseResult,
     TicketCreateInput,
     TicketCreateResult,
@@ -43,6 +45,13 @@ class TicketService:
             raise ValidationError("Ticket title cannot be empty.", hint='Pass `--title "Short task title"`.')
 
         public_id = self._allocate_public_id(session, clean_title, explicit_id=payload.public_id)
+        mode = resolve_execution_mode(payload.ticket_type, payload.execution_mode)
+
+        source_fog_id = (payload.source_fog_id or "").strip() or None
+        if source_fog_id:
+            from wr.modules.fog.public import fog_service
+
+            fog_service.get_fog(session, source_fog_id)
 
         # Validate target tickets up front so we fail cleanly before writing partial state.
         blocks_targets = [self._require_ticket_row(session, target_id) for target_id in payload.blocks]
@@ -61,6 +70,8 @@ class TicketService:
             answer="",
             created_at=now,
             token_budget_hint=payload.token_budget_hint,
+            execution_mode=mode.value,
+            source_fog_id=source_fog_id,
         )
         created = ticket_repository.save_row(session, row)
         created_id = int(created.id or 0)
@@ -165,8 +176,16 @@ class TicketService:
         *,
         public_id: str,
         answer: str = "",
+        decide_summary: str | None = None,
+        out_why: str | None = None,
     ) -> TicketCloseResult:
-        """Close a ticket with an optional answer; idempotent when re-closed with the same answer."""
+        """Close a ticket; optionally create a linked D# (`--decide`) or out entry (`--out`) atomically."""
+        if decide_summary and out_why:
+            raise ValidationError(
+                "Provide only one of `--decide` or `--out` when closing a ticket.",
+                hint="Close with an answer only, or add a decision, or mark out of scope.",
+            )
+
         row = self._require_ticket_row(session, public_id)
         cleaned_answer = answer.strip()
 
@@ -203,6 +222,32 @@ class TicketService:
                 known_ticket_ids=self.list_all_ticket_public_ids(session),
             )
 
+        decision_result: TicketCloseDecisionResult | None = None
+        out_entry_id: str | None = None
+        if decide_summary and decide_summary.strip():
+            from wr.modules.decisions.public import DecisionCreateInput, decision_service
+
+            created = decision_service.record_decision(
+                session,
+                DecisionCreateInput(
+                    summary=decide_summary.strip(),
+                    detail=cleaned_answer,
+                    topic="",
+                    ticket_public_id=saved.public_id,
+                ),
+            )
+            decision_result = TicketCloseDecisionResult(decision_id=created.id, summary=created.summary)
+        elif out_why and out_why.strip():
+            from wr.modules.out.public import out_service
+
+            out_created = out_service.add_from_ticket_close(
+                session,
+                what=saved.title,
+                why=out_why.strip(),
+                ticket_public_id=saved.public_id,
+            )
+            out_entry_id = out_created.id
+
         return TicketCloseResult(
             public_id=saved.public_id,
             title=saved.title,
@@ -210,6 +255,8 @@ class TicketService:
             closed_at=saved.closed_at or now,
             answer=saved.answer,
             idempotent=False,
+            decision=decision_result,
+            out_entry_id=out_entry_id,
         )
 
     def find_unblocked_ready_tickets(self: TicketService, session: Session) -> ReadyTicketsResult:
@@ -330,6 +377,8 @@ class TicketService:
             created_at=row.created_at,
             closed_at=row.closed_at,
             token_budget_hint=row.token_budget_hint,
+            execution_mode=execution_mode_for_type(TicketType(row.ticket_type), row.execution_mode),
+            source_fog_id=row.source_fog_id,
         )
 
     @staticmethod
@@ -341,6 +390,7 @@ class TicketService:
             ticket_type=TicketType(row.ticket_type),
             status=TicketStatus(row.status),
             assignee=row.assignee,
+            execution_mode=execution_mode_for_type(TicketType(row.ticket_type), row.execution_mode),
         )
 
 

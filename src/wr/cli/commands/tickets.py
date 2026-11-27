@@ -10,7 +10,7 @@ from wr.cli.context import (
     emit_command_output,
     run_with_room_session,
 )
-from wr.commons.types import TicketType
+from wr.commons.types import ExecutionMode, TicketType
 from wr.modules.tickets.public import (
     ReadyTicketsResult,
     TicketClaimResult,
@@ -76,6 +76,13 @@ def register_ticket_commands(
         help="Ticket public_id(s) that block this ticket (comma-separated or repeated).",
     )
     p_add.add_argument("--discovered-from", default=None, help="Parent ticket public_id that spawned this ticket.")
+    p_add.add_argument(
+        "--mode",
+        choices=[item.value for item in ExecutionMode],
+        default=None,
+        help="AFK/HITL (required when --type task).",
+    )
+    p_add.add_argument("--from-fog", dest="from_fog", default=None, help="Link new ticket to fog id F#.")
     p_add.set_defaults(handler=handle_ticket_add)
 
     p_claim = ticket_sub.add_parser(
@@ -108,13 +115,15 @@ def register_ticket_commands(
     )
     p_close.add_argument("public_id", help="Ticket public_id to close.")
     p_close.add_argument("--answer", default="", help="Concise recorded conclusion or answer.")
+    p_close.add_argument("--decide", default=None, help="Close and create linked decision D# with this summary.")
+    p_close.add_argument("--out", default=None, help="Close and create linked out-of-scope entry with this why.")
     p_close.set_defaults(handler=handle_ticket_close)
 
     p_ready = subparsers.add_parser(
         "ready",
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="List unblocked open tickets ordered by priority (grilling > impl > prototype > research > chart).",
+        description="List unblocked open tickets ordered by priority (grilling > impl > prototype > research > task).",
         epilog="Examples:\n  wr ready -r alpha\n  wr ready -r alpha --json",
     )
     p_ready.set_defaults(handler=handle_ready)
@@ -130,6 +139,8 @@ def handle_ticket_add(args: argparse.Namespace) -> int:
         blocks=_split_csv_flags(args.blocks),
         blocked_by=_split_csv_flags(args.blocked_by),
         discovered_from=args.discovered_from,
+        execution_mode=ExecutionMode(args.mode) if args.mode else None,
+        source_fog_id=args.from_fog,
     )
     result = run_with_room_session(args, lambda session, _t, _s: ticket_service.add_ticket(session, payload))
     return emit_command_output(
@@ -168,6 +179,8 @@ def handle_ticket_close(args: argparse.Namespace) -> int:
             session,
             public_id=args.public_id,
             answer=args.answer,
+            decide_summary=args.decide,
+            out_why=args.out,
         ),
     )
     return emit_command_output(
@@ -226,4 +239,7 @@ def _format_ready_human(result: ReadyTicketsResult) -> str:
     """Format `wr ready` tickets one per line in priority order."""
     if not result.tickets:
         return "No unblocked open tickets ready."
-    return "\n".join(f"{t.public_id} | {t.ticket_type.value} | {t.title}" for t in result.tickets)
+    return "\n".join(
+        f"{t.public_id} | {t.ticket_type.value} | {t.execution_mode.value if t.execution_mode else '-'} | {t.title}"
+        for t in result.tickets
+    )

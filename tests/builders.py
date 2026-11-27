@@ -6,7 +6,7 @@ from pathlib import Path
 
 from sqlmodel import Session
 
-from wr.commons.types import ArtifactKind, DocKind, TicketType
+from wr.commons.types import ArtifactKind, DocKind, ExecutionMode, TicketType
 from wr.modules.artifacts.public import Artifact, ArtifactCreateInput, artifact_service
 from wr.modules.decisions.public import Decision, DecisionCreateInput, decision_service
 from wr.modules.docs.public import DocWriteResult
@@ -24,6 +24,8 @@ def build_ticket(
     blocks: list[str] | None = None,
     blocked_by: list[str] | None = None,
     discovered_from: str | None = None,
+    execution_mode: ExecutionMode | None = None,
+    source_fog_id: str | None = None,
 ) -> TicketCreateResult:
     """Create and flush a real ticket via `ticket_service.add_ticket`."""
     return ticket_service.add_ticket(
@@ -36,6 +38,8 @@ def build_ticket(
             blocks=blocks or [],
             blocked_by=blocked_by or [],
             discovered_from=discovered_from,
+            execution_mode=execution_mode,
+            source_fog_id=source_fog_id,
         ),
     )
 

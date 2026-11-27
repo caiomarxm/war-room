@@ -18,7 +18,7 @@ class TicketType(StrEnum):
     IMPL = "impl"
     PROTOTYPE = "prototype"
     RESEARCH = "research"
-    CHART = "chart"
+    TASK = "task"
 
 
 TICKET_TYPE_PRIORITY: dict[TicketType, int] = {
@@ -26,8 +26,39 @@ TICKET_TYPE_PRIORITY: dict[TicketType, int] = {
     TicketType.IMPL: 1,
     TicketType.PROTOTYPE: 2,
     TicketType.RESEARCH: 3,
-    TicketType.CHART: 4,
+    TicketType.TASK: 4,
 }
+
+
+class ExecutionMode(StrEnum):
+    """Whether work runs AFK (subagent alone) or HITL (user in the loop)."""
+
+    AFK = "afk"
+    HITL = "hitl"
+
+
+class FogStatus(StrEnum):
+    """Lifecycle of a fog item (in-scope question not yet sharp enough to ticket)."""
+
+    OPEN = "open"
+    RESOLVED = "resolved"
+
+
+class FogResolutionKind(StrEnum):
+    """How a resolved fog item was dispositioned."""
+
+    TICKET = "ticket"
+    DECISION = "decision"
+    OUT = "out"
+    DROP = "drop"
+
+
+class OutOfScopeSource(StrEnum):
+    """Provenance of an out-of-scope entry."""
+
+    MANUAL = "manual"
+    FOG = "fog"
+    TICKET = "ticket"
 
 
 class TicketStatus(StrEnum):

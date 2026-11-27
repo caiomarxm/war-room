@@ -638,3 +638,105 @@ def test_doc_add_and_update_extract_ticket_links_as_ticket_kind(
     assert code == 0
     title_only_outbound = {(item["dst_kind"], item["dst_id"]) for item in json.loads(out)["outbound"]}
     assert title_only_outbound == {("ticket", "impl-02"), ("ticket", "impl-03")}
+
+
+def test_inprocess_fog_out_room_and_required_room_flag(
+    wr_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise fog/out/room CLI paths and mandatory `-r` on room-scoped commands."""
+    _invoke(
+        ["init", "scope-room", "--destination", "Dest v1", "--notes", "init notes"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    code, _, err = _invoke(["resume"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
+    assert code != 0 and "-r" in err
+
+    code, out, _ = _invoke(
+        ["fog", "add", "-r", "scope-room", "Hook ordering unclear"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "F1" in out
+
+    code, out, _ = _invoke(["fog", "list", "-r", "scope-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
+    assert code == 0 and "Hook ordering" in out
+
+    _invoke(
+        ["out", "add", "-r", "scope-room", "Company wiki", "--why", "Local only"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    code, out, _ = _invoke(["out", "list", "-r", "scope-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
+    assert code == 0 and "O1" in out and "Company wiki" in out
+
+    _invoke(
+        ["room", "destination", "-r", "scope-room", "Dest v2"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    code, out, _ = _invoke(
+        ["room", "show", "-r", "scope-room"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "Dest v2" in out and "History" in out
+
+    code, out, _ = _invoke(
+        ["fog", "resolve", "F1", "-r", "scope-room", "--drop", "Not actionable"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0
+    code, out, _ = _invoke(
+        ["fog", "show", "F1", "-r", "scope-room"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0 and "drop" in out.lower()
+
+    code, _, err = _invoke(
+        ["ticket", "add", "-r", "scope-room", "--title", "No mode", "--type", "task"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code != 0 and "mode" in err.lower()
+
+    code, out, _ = _invoke(
+        ["resume", "-r", "scope-room", "--json"],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    payload = json.loads(out)
+    assert payload["notes"] == "init notes"
+    assert payload["out_of_scope_count"] == 1
+
+    code, _, err = _invoke(
+        [
+            "ticket",
+            "add",
+            "-r",
+            "scope-room",
+            "--title",
+            "Bad",
+            "--type",
+            "research",
+            "--mode",
+            "afk",
+        ],
+        wr_home=wr_home,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code != 0 and "only valid for type `task`" in err

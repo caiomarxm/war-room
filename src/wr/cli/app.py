@@ -8,6 +8,8 @@ import sys
 from wr.cli.commands.artifacts import register_artifact_commands
 from wr.cli.commands.decisions import register_decision_commands
 from wr.cli.commands.docs import register_doc_commands
+from wr.cli.commands.fog import register_fog_commands
+from wr.cli.commands.out_cmds import register_out_commands
 from wr.cli.commands.rooms import register_room_commands
 from wr.cli.commands.tickets import register_ticket_commands
 from wr.cli.context import ActionableArgumentParser, build_shared_flags_parser, use_json_output
@@ -18,14 +20,19 @@ _STAGE_GROUPED_OVERVIEW = """War Room CLI — SQLite FTS5 state store for AI age
 Room & lifecycle:
   init        Create .war-rooms/<slug>/, prototypes/, artifacts/, and warroom.db
   list        List all war rooms under WR_HOME (one line per room)
-  resume      Cold-start orientation snapshot (frontier, tickets, decisions, next ready)
+  room        Room notes, destination history (`room show|notes|destination`)
+  resume      Cold-start orientation snapshot (frontier, tickets, decisions, fog, next ready)
   phase       Update active phase/goal (`phase set`) or view transitions (`phase history`)
   cleanse     Reachability check, safe DB archival (`--apply`), prototype disk prune
   backup      Checkpoint WAL and write a verified backup copy of warroom.db
 
 Tickets & handoff:
   ticket      Create (`add`), atomically claim (`claim`), or close (`close`) tickets
-  ready       Priority-ordered unblocked open tickets (grilling > impl > prototype > research > chart)
+  ready       Priority-ordered unblocked open tickets (shows AFK/HITL mode per row)
+
+Fog & scope:
+  fog         Add/list/show/resolve in-scope questions not yet tickets
+  out         Record and list out-of-scope work
 
 Decisions & grilling:
   decide      Record an active decision with monotonic ID (D1, D2, ...)
@@ -63,6 +70,8 @@ def build_root_parser() -> ActionableArgumentParser:
         help=argparse.SUPPRESS,
     )
     register_room_commands(subparsers)
+    register_fog_commands(subparsers)
+    register_out_commands(subparsers)
     register_ticket_commands(subparsers)
     register_decision_commands(subparsers)
     register_doc_commands(subparsers)

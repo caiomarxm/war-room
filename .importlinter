@@ -17,7 +17,10 @@ forbidden_modules =
     wr.modules.rooms.core
     wr.modules.rooms.database
     wr.modules.tickets.core
-    wr.modules.tickets.database
+    wr.modules.fog.core
+    wr.modules.fog.database
+    wr.modules.out.core
+    wr.modules.out.database
 
 [importlinter:contract:protect-artifacts-internals]
 name = Artifacts core and database are private to artifacts
@@ -83,3 +86,33 @@ source_modules =
 forbidden_modules =
     wr.modules.tickets.core
     wr.modules.tickets.database
+
+[importlinter:contract:protect-fog-internals]
+name = Fog core and database are private to fog
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.modules.artifacts
+    wr.modules.decisions
+    wr.modules.docs
+    wr.modules.rooms
+    wr.modules.tickets
+    wr.modules.out
+forbidden_modules =
+    wr.modules.fog.core
+    wr.modules.fog.database
+
+[importlinter:contract:protect-out-internals]
+name = Out core and database are private to out
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    wr.modules.artifacts
+    wr.modules.decisions
+    wr.modules.docs
+    wr.modules.rooms
+    wr.modules.tickets
+    wr.modules.fog
+forbidden_modules =
+    wr.modules.out.core
+    wr.modules.out.database

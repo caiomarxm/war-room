@@ -1,0 +1,1 @@
+"""Fog persistence layer."""

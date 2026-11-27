@@ -15,6 +15,7 @@ from wr.modules.rooms.core.models import (
     Room,
     RoomExportPayload,
     RoomListResult,
+    RoomShowResult,
     RoomSummary,
     RoomTarget,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "Room",
     "RoomExportPayload",
     "RoomListResult",
+    "RoomShowResult",
     "RoomService",
     "RoomSummary",
     "RoomTarget",

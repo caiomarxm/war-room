@@ -12,7 +12,7 @@ class TicketRow(SQLModel, table=True):
     __tablename__ = "tickets"
     __table_args__ = (
         CheckConstraint(
-            "ticket_type IN ('research','grilling','prototype','impl','chart')",
+            "ticket_type IN ('research','grilling','prototype','impl','task')",
             name="ck_tickets_type",
         ),
         CheckConstraint(
@@ -39,6 +39,8 @@ class TicketRow(SQLModel, table=True):
     )
     closed_at: str | None = Field(default=None, nullable=True)
     token_budget_hint: int | None = Field(default=None, nullable=True)
+    execution_mode: str | None = Field(default=None, nullable=True)
+    source_fog_id: str | None = Field(default=None, nullable=True)
 
 
 class TicketEdgeRow(SQLModel, table=True):

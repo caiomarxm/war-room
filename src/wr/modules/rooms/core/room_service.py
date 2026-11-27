@@ -7,7 +7,7 @@ from pathlib import Path
 
 from sqlmodel import Session
 
-from wr.commons.errors import AmbiguousRoomError, NotFoundError, ValidationError
+from wr.commons.errors import NotFoundError, ValidationError
 from wr.commons.types import (
     DocKind,
     EntityKind,
@@ -17,7 +17,7 @@ from wr.commons.types import (
     TicketStatus,
     utc_now_iso,
 )
-from wr.database.engine import checkpoint_and_copy_database, create_war_room_engine, initialize_schema
+from wr.database.engine import checkpoint_and_copy_database, create_war_room_engine, ensure_database_ready
 from wr.database.session import open_session
 from wr.modules.artifacts.public import artifact_service
 from wr.modules.decisions.public import DecisionReadResult, decision_service
@@ -32,6 +32,8 @@ from wr.modules.docs.public import (
     SearchResult,
     doc_service,
 )
+from wr.modules.fog.public import fog_service
+from wr.modules.out.public import out_service
 from wr.modules.rooms.core.models import (
     BackupResult,
     DesignExportResult,
@@ -43,6 +45,7 @@ from wr.modules.rooms.core.models import (
     Room,
     RoomExportPayload,
     RoomListResult,
+    RoomShowResult,
     RoomSummary,
     RoomTarget,
 )
@@ -53,6 +56,7 @@ from wr.settings import WarRoomSettings
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _MAX_RESUME_FRONTIER_BULLETS = 8
+_MAX_RESUME_OPEN_FOG = 8
 _MAX_RESUME_DECISIONS = 15
 _MAX_RESUME_PHASE_HISTORY = 3
 _MAX_LINKS_RETURNED = 30
@@ -69,25 +73,33 @@ class RoomService:
         slug: str,
         destination: str = "",
         goal: str = "",
+        notes: str = "",
     ) -> Room:
         """Return the existing primary room row in `session`, or insert a fresh one for `slug`."""
         existing_row = room_repository.get_by_slug(session, slug) or room_repository.get_primary_room(session)
         if existing_row is not None:
+            if notes.strip() and not existing_row.notes:
+                existing_row.notes = notes.strip()
+                room_repository.save_row(session, existing_row)
             return self._to_room_model(existing_row)
 
         now = utc_now_iso()
+        clean_destination = destination.strip()
         created_row = room_repository.save_row(
             session,
             RoomRow(
                 slug=slug,
-                destination=destination.strip(),
+                destination=clean_destination,
                 frontier="",
                 phase="explore",
                 goal=goal.strip(),
+                notes=notes.strip(),
                 created_at=now,
                 updated_at=now,
             ),
         )
+        if clean_destination:
+            room_repository.append_destination(session, destination=clean_destination, set_at=now)
         return self._to_room_model(created_row)
 
     def init_room(
@@ -96,6 +108,7 @@ class RoomService:
         *,
         slug: str,
         destination: str = "",
+        notes: str = "",
     ) -> InitRoomResult:
         """Create `.war-rooms/<slug>/`, `prototypes/`, `artifacts/`, and `warroom.db` idempotently."""
         clean_slug = slug.strip()
@@ -117,9 +130,14 @@ class RoomService:
 
         engine = create_war_room_engine(db_path)
         try:
-            initialize_schema(engine)
+            ensure_database_ready(engine)
             with open_session(engine) as session:
-                room_model = self.ensure_room_in_session(session, slug=clean_slug, destination=destination)
+                room_model = self.ensure_room_in_session(
+                    session,
+                    slug=clean_slug,
+                    destination=destination,
+                    notes=notes,
+                )
                 warning = (
                     f"War room '{clean_slug}' already exists at {db_path}; preserved existing data."
                     if already_existed
@@ -146,6 +164,7 @@ class RoomService:
             db_path = settings.room_db_path(slug)
             engine = create_war_room_engine(db_path)
             try:
+                ensure_database_ready(engine)
                 with open_session(engine) as session:
                     row = room_repository.get_primary_room(session)
                     open_count = ticket_service.count_open_tickets(session)
@@ -173,19 +192,10 @@ class RoomService:
         explicit_room: str | None = None,
         cwd: Path | None = None,
     ) -> RoomTarget:
-        """Resolve which war room to operate on, failing fast if ambiguous or missing.
-
-        Resolution precedence:
-        1. Explicit `--room` / `-r` flag.
-        2. `WR_ROOM` environment variable (`settings.default_room`).
-        3. Auto-detection when `cwd` is inside `.war-rooms/<slug>/...`.
-        4. Single room auto-select when exactly one room exists; fail fast when >1 rooms exist.
-        """
+        """Resolve which war room to operate on; `-r <slug>` is required (never guessed)."""
+        _ = cwd
         available_slugs = self.discover_room_slugs(settings)
-
-        chosen_slug = (explicit_room or "").strip() or (settings.default_room or "").strip() or None
-        if chosen_slug is None:
-            chosen_slug = self._detect_slug_from_cwd(settings, cwd=cwd)
+        chosen_slug = (explicit_room or "").strip() or None
 
         if chosen_slug is None:
             if len(available_slugs) == 0:
@@ -193,14 +203,11 @@ class RoomService:
                     f"No war rooms found under {settings.war_rooms_dir}.",
                     hint="Run `wr init <slug>` to create your first war room.",
                 )
-            if len(available_slugs) == 1:
-                chosen_slug = available_slugs[0]
-            else:
-                slug_list = ", ".join(available_slugs)
-                raise AmbiguousRoomError(
-                    f"Multiple war rooms exist ({slug_list}); refusing to guess.",
-                    hint=f"Pass `-r <slug>` (e.g. `-r {available_slugs[0]}`) or set `WR_ROOM=<slug>`.",
-                )
+            slug_list = ", ".join(available_slugs)
+            raise ValidationError(
+                "Room slug is required.",
+                hint=f"Pass `-r <slug>` (available: {slug_list}).",
+            )
 
         db_path = settings.room_db_path(chosen_slug)
         if not db_path.is_file():
@@ -312,9 +319,16 @@ class RoomService:
             in_progress_count=len(in_progress_tickets),
         )
 
+        fog_limit = None if full else _MAX_RESUME_OPEN_FOG
+        open_fog = fog_service.list_open_fog(session).items
+        if fog_limit is not None:
+            open_fog = open_fog[:fog_limit]
+        out_count = out_service.count_out(session)
+
         return ResumePayload(
             slug=room_row.slug,
             destination=room_row.destination,
+            notes=room_row.notes,
             phase=room_row.phase,
             goal=room_row.goal,
             frontier=frontier_bullets[:_MAX_RESUME_FRONTIER_BULLETS],
@@ -323,6 +337,62 @@ class RoomService:
             active_decisions=active_decisions,
             phase_history=[self._to_phase_transition(row) for row in history_rows],
             suggested_next_ticket=suggested_next,
+            open_fog=open_fog,
+            out_of_scope_count=out_count,
+        )
+
+    def set_room_notes(self: RoomService, session: Session, *, notes: str) -> Room:
+        """Replace the room notes field (not stored as a doc)."""
+        room_row = self._require_room_row(session)
+        room_row.notes = notes.strip()
+        room_row.updated_at = utc_now_iso()
+        saved = room_repository.save_row(session, room_row)
+        return self._to_room_model(saved)
+
+    def backfill_destination_history(self: RoomService, session: Session) -> bool:
+        """Seed `destination_history` from the current destination when the table is empty (idempotent)."""
+        if room_repository.list_destination_history(session):
+            return False
+        room_row = room_repository.get_primary_room(session)
+        if room_row is None:
+            return False
+        destination = room_row.destination.strip()
+        if not destination:
+            return False
+        stamp = room_row.created_at or utc_now_iso()
+        room_repository.append_destination(session, destination=destination, set_at=stamp)
+        return True
+
+    def set_room_destination(self: RoomService, session: Session, *, destination: str) -> Room:
+        """Update destination and append prior value to destination history."""
+        clean = destination.strip()
+        if not clean:
+            raise ValidationError(
+                "Destination cannot be empty.",
+                hint='Pass `wr room destination -r <slug> "New objective"`.',
+            )
+        room_row = self._require_room_row(session)
+        now = utc_now_iso()
+        previous = room_row.destination.strip()
+        if previous and previous != clean:
+            room_repository.append_destination(session, destination=previous, set_at=now)
+        room_row.destination = clean
+        room_row.updated_at = now
+        saved = room_repository.save_row(session, room_row)
+        return self._to_room_model(saved)
+
+    def get_room_show(self: RoomService, session: Session) -> RoomShowResult:
+        """Return room metadata including destination history."""
+        from wr.modules.rooms.core.models import DestinationEntry
+
+        room_row = self._require_room_row(session)
+        history_rows = room_repository.list_destination_history(session)
+        return RoomShowResult(
+            room=self._to_room_model(room_row),
+            destination_history=[
+                DestinationEntry(id=int(row.id or 0), destination=row.destination, set_at=row.set_at)
+                for row in history_rows
+            ],
         )
 
     def add_doc(
@@ -721,6 +791,7 @@ class RoomService:
             frontier=row.frontier,
             phase=row.phase,
             goal=row.goal,
+            notes=row.notes,
             created_at=row.created_at,
             updated_at=row.updated_at,
         )

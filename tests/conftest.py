@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
 
-from wr.database.engine import create_war_room_engine, initialize_schema
+from wr.database.engine import create_war_room_engine, ensure_database_ready
 from wr.modules.rooms.public import room_service
 from wr.settings import WarRoomSettings
 
@@ -21,7 +21,7 @@ from wr.settings import WarRoomSettings
 def memory_engine() -> Iterator[Engine]:
     """Create a fresh in-memory SQLite SQLModel engine with full schema and FTS5 triggers."""
     engine = create_war_room_engine(None)
-    initialize_schema(engine)
+    ensure_database_ready(engine)
     yield engine
     engine.dispose()
 

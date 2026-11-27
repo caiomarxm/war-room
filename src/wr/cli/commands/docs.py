@@ -303,6 +303,8 @@ def _format_read_human(
         return "\n".join(lines)
     ticket = result.ticket
     lines = [f"{ticket.public_id} [{ticket.ticket_type.value}/{ticket.status.value}] {ticket.title}"]
+    if ticket.source_fog_id:
+        lines.append(f"From fog: {ticket.source_fog_id}")
     if ticket.assignee:
         lines.append(f"Assignee: {ticket.assignee}")
     if ticket.question:

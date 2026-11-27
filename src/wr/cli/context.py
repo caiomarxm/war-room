@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlmodel import Session
 
 from wr.commons.formatting import render_json_payload
-from wr.database.engine import create_war_room_engine
+from wr.database.engine import create_war_room_engine, ensure_database_ready
 from wr.database.session import open_session
 from wr.modules.rooms.public import RoomTarget, room_service
 from wr.settings import WarRoomSettings
@@ -65,7 +65,7 @@ def build_shared_flags_parser(*, suppress_defaults: bool = True) -> argparse.Arg
         dest="room",
         default=default_room,
         metavar="SLUG",
-        help="Target war room slug (overrides $WR_ROOM and cwd detection).",
+        help="Target war room slug (required on room-scoped commands).",
     )
     parent.add_argument(
         "--json",
@@ -99,7 +99,7 @@ def use_json_output(args: argparse.Namespace) -> bool:
 
 
 def resolve_target_room(args: argparse.Namespace) -> tuple[WarRoomSettings, RoomTarget]:
-    """Load `WarRoomSettings` and resolve the target room using `-r`, `$WR_ROOM`, or cwd."""
+    """Load `WarRoomSettings` and resolve the target room from required `-r <slug>`."""
     settings = WarRoomSettings.from_env()
     target = room_service.resolve_room_target(settings, explicit_room=getattr(args, "room", None))
     return settings, target
@@ -112,6 +112,7 @@ def run_with_room_session(
     """Resolve the active room, open a transactional SQLModel session, and execute `operation`."""
     settings, target = resolve_target_room(args)
     engine = create_war_room_engine(target.db_path)
+    ensure_database_ready(engine)
     try:
         with open_session(engine) as session:
             return operation(session, target, settings)

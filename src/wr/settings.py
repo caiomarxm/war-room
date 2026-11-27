@@ -19,11 +19,6 @@ class WarRoomSettings(BaseSettings):
         validation_alias=AliasChoices("wr_home", "WR_HOME"),
         description="Root directory containing the .war-rooms folder.",
     )
-    default_room: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("default_room", "WR_ROOM"),
-        description="Default room slug from WR_ROOM.",
-    )
     default_assignee: str = Field(
         default="agent",
         validation_alias=AliasChoices("default_assignee", "USER"),
@@ -42,15 +37,6 @@ class WarRoomSettings(BaseSettings):
         if isinstance(value, Path):
             return value.expanduser().resolve()
         return value
-
-    @field_validator("default_room", mode="before")
-    @classmethod
-    def _normalize_default_room(cls: type[WarRoomSettings], value: object) -> str | None:
-        """Treat blank `WR_ROOM` values as unset."""
-        if value is None:
-            return None
-        cleaned = str(value).strip()
-        return cleaned or None
 
     @field_validator("default_assignee", mode="before")
     @classmethod
