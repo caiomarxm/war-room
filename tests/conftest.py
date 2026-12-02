@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import io
 import os
 import subprocess
 import sys
@@ -12,9 +15,52 @@ import pytest
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
 
+from wr.cli.app import main as wr_cli_main
 from wr.database.engine import create_war_room_engine, ensure_database_ready
 from wr.modules.rooms.public import room_service
 from wr.settings import WarRoomSettings
+
+
+@dataclasses.dataclass(slots=True)
+class CliResult:
+    """In-process CLI invocation result."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+def invoke_wr(
+    args: list[str],
+    *,
+    wr_home: Path,
+    input_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    unset_wr_room: bool = True,
+) -> CliResult:
+    """Execute `wr.cli.app.main` in-process with isolated `WR_HOME` and captured stdio."""
+    saved_env = dict(os.environ)
+    saved_stdin = sys.stdin
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    try:
+        os.environ["WR_HOME"] = str(wr_home)
+        if unset_wr_room:
+            os.environ.pop("WR_ROOM", None)
+        if extra_env:
+            os.environ.update(extra_env)
+        if input_text is not None:
+            sys.stdin = io.StringIO(input_text)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = int(wr_cli_main(args))
+            except SystemExit as exc:
+                exit_code = int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
+        return CliResult(exit_code=exit_code, stdout=stdout_buf.getvalue(), stderr=stderr_buf.getvalue())
+    finally:
+        sys.stdin = saved_stdin
+        os.environ.clear()
+        os.environ.update(saved_env)
 
 
 @pytest.fixture

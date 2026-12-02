@@ -1,4 +1,4 @@
-"""Thin CLI handlers for tickets and ready queue: `ticket add|claim|close|list|reopen|unclaim`, `ready`."""
+"""Thin CLI handlers for tickets and ready queue: `ticket add|claim|close|defer|list|reopen|unclaim`, `ready`."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from wr.modules.tickets.public import (
     TicketCloseResult,
     TicketCreateInput,
     TicketCreateResult,
+    TicketDeferResult,
     TicketListItem,
     TicketListResult,
     TicketReopenResult,
@@ -29,36 +30,19 @@ from wr.modules.tickets.public import (
 def register_ticket_commands(
     subparsers: argparse._SubParsersAction[ActionableArgumentParser],
 ) -> None:
-    """Register `ticket` (add, claim, close, list, reopen, unclaim) and `ready` subparsers."""
+    """Register `ticket` (add, claim, close, defer, list, reopen, unclaim) and `ready` subparsers."""
     shared = build_shared_flags_parser(suppress_defaults=True)
 
     p_ticket = subparsers.add_parser(
         "ticket",
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Create, claim, list, reopen, unclaim, or close war-room work tickets.",
-        epilog=(
-            "Examples:\n"
-            '  wr ticket add -r alpha --title "Probe FTS5" --type research --question "Is Porter fast?"\n'
-            "  wr ticket list -r alpha --status closed --all\n"
-            '  wr ticket reopen probe-fts5 -r alpha --reason "Need another pass"'
-        ),
+        description="Manage work tickets: add, claim, close, defer, list, reopen, unclaim.",
     )
     ticket_sub = p_ticket.add_subparsers(dest="ticket_cmd", metavar="<action>", required=True)
 
-    p_add = ticket_sub.add_parser(
-        "add",
-        help="Create a new open ticket with optional edges",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Add a new open ticket with optional blocking and discovery edges.",
-        epilog=(
-            "Examples:\n"
-            '  wr ticket add -r alpha --title "Lock schema" --type grilling --question "WAL or rollback?"\n'
-            '  wr ticket add -r alpha --id impl-01 --title "Build CLI" --type impl --blocked-by lock-schema'
-        ),
-    )
-    p_add.add_argument("--title", required=True, help="Short action-oriented ticket title.")
+    p_add = ticket_sub.add_parser("add", help="Create an open or deferred ticket", parents=[shared])
+    p_add.add_argument("public_id", help="Readable unique ticket ID (e.g. impl-01, probe).")
     p_add.add_argument(
         "--type",
         dest="ticket_type",
@@ -66,137 +50,87 @@ def register_ticket_commands(
         choices=[item.value for item in TicketType],
         help="Work category (controls ready queue priority).",
     )
-    p_add.add_argument("--id", dest="public_id", default=None, help="Optional explicit public_id (e.g. impl-01).")
-    p_add.add_argument("--question", default="", help="Core question or objective for the ticket.")
-    p_add.add_argument(
-        "--blocks",
-        action="append",
-        default=[],
-        help="Ticket public_id(s) blocked by this ticket (comma-separated or repeated).",
-    )
-    p_add.add_argument(
-        "--blocked-by",
-        action="append",
-        default=[],
-        help="Ticket public_id(s) that block this ticket (comma-separated or repeated).",
-    )
-    p_add.add_argument("--discovered-from", default=None, help="Parent ticket public_id that spawned this ticket.")
+    p_add.add_argument("--title", required=True, help="Short action-oriented ticket title.")
+    p_add.add_argument("--question", default="", help="Core question or objective.")
     p_add.add_argument(
         "--mode",
         choices=[item.value for item in ExecutionMode],
         default=None,
         help="AFK/HITL (required when --type task).",
     )
-    p_add.add_argument("--from-fog", dest="from_fog", default=None, help="Link new ticket to fog id F#.")
+    p_add.add_argument("--blocks", action="append", default=[], help="Ticket IDs blocked by this ticket.")
+    p_add.add_argument("--blocked-by", action="append", default=[], help="Ticket IDs blocking this ticket.")
+    p_add.add_argument("--discovered-from", default=None, help="Parent ticket ID that spawned this ticket.")
+    p_add.add_argument("--from-fog", dest="from_fog", default=None, help="Originating fog ID (F#).")
+    p_add.add_argument("--until", default=None, help="Defer until an open ticket ID or registered phase slug.")
+    p_add.add_argument("--new-phase", action="store_true", help="Register unknown phase slug for --until.")
     p_add.set_defaults(handler=handle_ticket_add)
 
     p_claim = ticket_sub.add_parser(
-        "claim",
-        help="Atomically claim an open, unclaimed ticket",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Atomically claim an open, unclaimed ticket (fails closed on race).",
-        epilog=(
-            "Examples:\n"
-            "  wr ticket claim impl-01 -r alpha --assignee agent-1\n"
-            "  wr ticket claim probe -r alpha --json"
-        ),
+        "claim", help="Atomically claim an open ticket (injects scoped rules)", parents=[shared]
     )
-    p_claim.add_argument("public_id", help="Ticket public_id to claim.")
+    p_claim.add_argument("public_id", help="Ticket ID to claim.")
     p_claim.add_argument("--assignee", default=None, help="Assignee name (defaults to $USER or 'agent').")
     p_claim.set_defaults(handler=handle_ticket_claim)
 
     p_close = ticket_sub.add_parser(
-        "close",
-        help="Close a ticket with an optional answer (idempotent)",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Close a ticket and record its answer (idempotent for identical answer).",
-        epilog=(
-            "Examples:\n"
-            '  wr ticket close probe -r alpha --answer "Verified WAL + FTS5"\n'
-            '  wr ticket close impl-01 -r alpha --answer "Shipped" --json'
-        ),
+        "close", help="Close a ticket (and auto-wake dependent deferred items)", parents=[shared]
     )
-    p_close.add_argument("public_id", help="Ticket public_id to close.")
-    p_close.add_argument("--answer", default="", help="Concise recorded conclusion or answer.")
+    p_close.add_argument("public_id", help="Ticket ID to close.")
+    p_close.add_argument(
+        "--answer",
+        "--note",
+        "--reason",
+        dest="answer",
+        default="",
+        help="Recorded conclusion, note, or reason.",
+    )
     p_close.add_argument("--decide", default=None, help="Close and create linked decision D# with this summary.")
-    p_close.add_argument("--out", default=None, help="Close and create linked out-of-scope entry with this why.")
+    p_close.add_argument("--detail", default=None, help="Optional rationale for --decide (defaults to --answer).")
+    p_close.add_argument("--topic", default="", help="Canonical topic slug for --decide.")
+    p_close.add_argument("--new-topic", action="store_true", help="Register unknown topic slug for --decide.")
+    p_close.add_argument(
+        "--out", default=None, help="Close and log out-of-scope entry (`what`, or `why` if --why omitted)."
+    )
+    p_close.add_argument("--why", default=None, help="Reason for --out.")
     p_close.set_defaults(handler=handle_ticket_close)
 
-    p_list = ticket_sub.add_parser(
-        "list",
-        help="List tickets by status (open + in_progress by default)",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="List tickets still in play (open and in_progress by default); use --all for closed/archived.",
-        epilog=("Examples:\n" "  wr ticket list -r alpha\n" "  wr ticket list -r alpha --all --type impl --json"),
-    )
+    p_defer = ticket_sub.add_parser("defer", help="Defer a ticket until a phase or another ticket", parents=[shared])
+    p_defer.add_argument("public_id", help="Ticket ID to defer.")
+    p_defer.add_argument("--until", required=True, help="Open ticket ID or registered phase slug.")
+    p_defer.add_argument("--new-phase", action="store_true", help="Register unknown phase slug on the fly.")
+    p_defer.set_defaults(handler=handle_ticket_defer)
+
+    p_list = ticket_sub.add_parser("list", help="List tickets (open + in_progress by default)", parents=[shared])
     p_list.add_argument(
-        "--all",
-        dest="include_all",
-        action="store_true",
-        help="Include closed and archived tickets (still respects explicit --status filters).",
+        "--all", dest="include_all", action="store_true", help="Include deferred, closed, and archived."
     )
-    p_list.add_argument(
-        "--status",
-        action="append",
-        default=[],
-        help="Filter by status (comma-separated or repeated).",
-    )
-    p_list.add_argument(
-        "--type",
-        dest="ticket_types",
-        action="append",
-        default=[],
-        help="Filter by ticket type (comma-separated or repeated).",
-    )
+    p_list.add_argument("--deferred", action="store_true", help="List deferred tickets only.")
+    p_list.add_argument("--status", action="append", default=[], help="Filter by status (CSV or repeated).")
+    p_list.add_argument("--type", dest="ticket_types", action="append", default=[], help="Filter by ticket type.")
     p_list.set_defaults(handler=handle_ticket_list)
 
-    p_reopen = ticket_sub.add_parser(
-        "reopen",
-        help="Reopen a closed ticket back to open",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Reopen a closed ticket, clearing assignee metadata and appending a reopen note.",
-        epilog=(
-            "Examples:\n"
-            '  wr ticket reopen probe -r alpha --reason "Follow-up work needed"\n'
-            "  wr ticket reopen probe -r alpha --reason Retry --json"
-        ),
-    )
-    p_reopen.add_argument("public_id", help="Closed ticket public_id to reopen.")
-    p_reopen.add_argument("--reason", required=True, help="Why the ticket is open again (appended to the answer).")
+    p_reopen = ticket_sub.add_parser("reopen", help="Reopen a closed ticket back to open", parents=[shared])
+    p_reopen.add_argument("public_id", help="Closed ticket ID to reopen.")
+    p_reopen.add_argument("--reason", "--note", dest="reason", default="", help="Optional reopen note.")
     p_reopen.set_defaults(handler=handle_ticket_reopen)
 
-    p_unclaim = ticket_sub.add_parser(
-        "unclaim",
-        help="Release an in_progress ticket back to open",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Unclaim an in_progress ticket (no ownership check) and optionally append a reason note.",
-        epilog=(
-            "Examples:\n"
-            "  wr ticket unclaim impl-01 -r alpha\n"
-            '  wr ticket unclaim impl-01 -r alpha --reason "Stalled subagent"'
-        ),
-    )
-    p_unclaim.add_argument("public_id", help="In-progress ticket public_id to unclaim.")
-    p_unclaim.add_argument("--reason", default=None, help="Optional note appended to the ticket answer.")
+    p_unclaim = ticket_sub.add_parser("unclaim", help="Release an in_progress ticket back to open", parents=[shared])
+    p_unclaim.add_argument("public_id", help="In-progress ticket ID to unclaim.")
+    p_unclaim.add_argument("--reason", "--note", dest="reason", default=None, help="Optional unclaim note.")
     p_unclaim.set_defaults(handler=handle_ticket_unclaim)
 
     p_ready = subparsers.add_parser(
         "ready",
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="List unblocked open tickets ordered by priority (grilling > impl > prototype > research > task).",
-        epilog="Examples:\n  wr ready -r alpha\n  wr ready -r alpha --json",
+        description="List unblocked open tickets for the current wave (never deferred).",
     )
     p_ready.set_defaults(handler=handle_ready)
 
 
 def handle_ticket_add(args: argparse.Namespace) -> int:
-    """Handle `wr ticket add` by building `TicketCreateInput` and calling `ticket_service.add_ticket`."""
+    """Handle `wr ticket add`."""
     payload = TicketCreateInput(
         title=args.title,
         ticket_type=TicketType(args.ticket_type),
@@ -207,6 +141,8 @@ def handle_ticket_add(args: argparse.Namespace) -> int:
         discovered_from=args.discovered_from,
         execution_mode=ExecutionMode(args.mode) if args.mode else None,
         source_fog_id=args.from_fog,
+        until=args.until,
+        new_phase=bool(args.new_phase),
     )
     result = run_with_room_session(args, lambda session, _t, _s: ticket_service.add_ticket(session, payload))
     return emit_command_output(
@@ -219,7 +155,7 @@ def handle_ticket_add(args: argparse.Namespace) -> int:
 
 
 def handle_ticket_claim(args: argparse.Namespace) -> int:
-    """Handle `wr ticket claim <public_id>` via atomic compare-and-set."""
+    """Handle `wr ticket claim <id>`."""
     result = run_with_room_session(
         args,
         lambda session, _t, settings: ticket_service.claim_ticket(
@@ -233,12 +169,12 @@ def handle_ticket_claim(args: argparse.Namespace) -> int:
         result,
         human_text=_format_ticket_claim_human(result),
         command_key="claim",
-        next_cmd=f"wr read {result.public_id} --json --full",
+        next_cmd=f"wr read {result.public_id}",
     )
 
 
 def handle_ticket_close(args: argparse.Namespace) -> int:
-    """Handle `wr ticket close <public_id>` with answer-hash idempotency."""
+    """Handle `wr ticket close <id>`."""
     result = run_with_room_session(
         args,
         lambda session, _t, _s: ticket_service.close_ticket(
@@ -246,7 +182,11 @@ def handle_ticket_close(args: argparse.Namespace) -> int:
             public_id=args.public_id,
             answer=args.answer,
             decide_summary=args.decide,
-            out_why=args.out,
+            decide_detail=args.detail,
+            decide_topic=args.topic,
+            decide_new_topic=bool(args.new_topic),
+            out_what=args.out,
+            out_why=args.why,
         ),
     )
     return emit_command_output(
@@ -254,12 +194,32 @@ def handle_ticket_close(args: argparse.Namespace) -> int:
         result,
         human_text=_format_ticket_close_human(result),
         command_key="default",
-        next_cmd="wr ready --json",
+        next_cmd="wr ready",
+    )
+
+
+def handle_ticket_defer(args: argparse.Namespace) -> int:
+    """Handle `wr ticket defer <id> --until <target>`."""
+    result = run_with_room_session(
+        args,
+        lambda session, _t, _s: ticket_service.defer_ticket(
+            session,
+            public_id=args.public_id,
+            until=args.until,
+            new_phase=bool(args.new_phase),
+        ),
+    )
+    return emit_command_output(
+        args,
+        result,
+        human_text=_format_ticket_defer_human(result),
+        command_key="default",
+        next_cmd=f"wr ticket list -r {args.room} --deferred",
     )
 
 
 def handle_ticket_list(args: argparse.Namespace) -> int:
-    """Handle `wr ticket list` with status and type filters."""
+    """Handle `wr ticket list`."""
     status_filters = _parse_ticket_status_filters(args.status)
     type_filters = _parse_ticket_type_filters(args.ticket_types)
     result = run_with_room_session(
@@ -267,6 +227,7 @@ def handle_ticket_list(args: argparse.Namespace) -> int:
         lambda session, _t, _s: ticket_service.list_tickets(
             session,
             include_all_statuses=bool(args.include_all),
+            deferred_only=bool(args.deferred),
             status_filters=status_filters or None,
             type_filters=type_filters or None,
         ),
@@ -282,7 +243,7 @@ def handle_ticket_list(args: argparse.Namespace) -> int:
 
 
 def handle_ticket_reopen(args: argparse.Namespace) -> int:
-    """Handle `wr ticket reopen <public_id>` for closed tickets only."""
+    """Handle `wr ticket reopen <id>`."""
     result = run_with_room_session(
         args,
         lambda session, _t, _s: ticket_service.reopen_ticket(
@@ -301,7 +262,7 @@ def handle_ticket_reopen(args: argparse.Namespace) -> int:
 
 
 def handle_ticket_unclaim(args: argparse.Namespace) -> int:
-    """Handle `wr ticket unclaim <public_id>` for in_progress tickets."""
+    """Handle `wr ticket unclaim <id>`."""
     result = run_with_room_session(
         args,
         lambda session, _t, _s: ticket_service.unclaim_ticket(
@@ -320,7 +281,7 @@ def handle_ticket_unclaim(args: argparse.Namespace) -> int:
 
 
 def handle_ready(args: argparse.Namespace) -> int:
-    """Handle `wr ready` by listing unblocked open tickets in priority order."""
+    """Handle `wr ready`."""
     result = run_with_room_session(
         args,
         lambda session, _t, _s: ticket_service.find_unblocked_ready_tickets(session),
@@ -356,7 +317,7 @@ def _parse_ticket_status_filters(values: list[str]) -> list[TicketStatus]:
         except ValueError:
             raise ValidationError(
                 f"Invalid ticket status '{raw}'.",
-                hint=f"Valid options: {valid}. Run `wr ticket list --help`.",
+                hint=f"Valid options: {valid}.",
             ) from None
         if status not in parsed:
             parsed.append(status)
@@ -373,7 +334,7 @@ def _parse_ticket_type_filters(values: list[str]) -> list[TicketType]:
         except ValueError:
             raise ValidationError(
                 f"Invalid ticket type '{raw}'.",
-                hint=f"Valid options: {valid}. Run `wr ticket list --help`.",
+                hint=f"Valid options: {valid}.",
             ) from None
         if ticket_type not in parsed:
             parsed.append(ticket_type)
@@ -382,18 +343,39 @@ def _parse_ticket_type_filters(values: list[str]) -> list[TicketType]:
 
 def _format_ticket_create_human(result: TicketCreateResult) -> str:
     """Format `wr ticket add` output concisely."""
-    return f"Added ticket {result.public_id} [{result.ticket_type.value}] ({result.status.value}): {result.title}"
+    gate = (
+        f" until {result.until_kind.value}:{result.until_target}" if result.until_kind and result.until_target else ""
+    )
+    return f"Added ticket {result.public_id} [{result.ticket_type.value}] ({result.status.value}{gate}): {result.title}"
+
+
+def _format_ticket_defer_human(result: TicketDeferResult) -> str:
+    """Format `wr ticket defer` confirmation."""
+    return f"Deferred {result.public_id} until {result.until_kind.value}:{result.until_target}: {result.title}"
 
 
 def _format_ticket_claim_human(result: TicketClaimResult) -> str:
-    """Format `wr ticket claim` output concisely."""
-    return f"Claimed {result.public_id} -> assignee={result.assignee} ({result.status.value})"
+    """Format `wr ticket claim` output, including auto-injected scoped rules if present."""
+    lines = [f"Claimed {result.public_id} -> assignee={result.assignee} ({result.status.value})"]
+    if result.rules:
+        lines.append(f"Rules ({result.ticket_type.value}):")
+        for rule in result.rules:
+            lines.append(f"  - {rule.id}: {rule.text}")
+    return "\n".join(lines)
 
 
 def _format_ticket_close_human(result: TicketCloseResult) -> str:
-    """Format `wr ticket close` output concisely."""
+    """Format `wr ticket close` output including decision/out and woken deferred IDs."""
     suffix = " (already closed, idempotent)" if result.idempotent else ""
-    return f"Closed {result.public_id}{suffix}: {result.title}"
+    lines = [f"Closed {result.public_id}{suffix}: {result.title}"]
+    if result.decision:
+        lines.append(f"Decision {result.decision.decision_id}: {result.decision.summary}")
+    if result.out_entry_id:
+        lines.append(f"Out of scope: {result.out_entry_id}")
+    woken = [*result.woken_tickets, *result.woken_fog]
+    if woken:
+        lines.append(f"Woken: {', '.join(woken)}")
+    return "\n".join(lines)
 
 
 def _format_ready_human(result: ReadyTicketsResult) -> str:
@@ -418,9 +400,14 @@ def _format_ticket_list_line(item: TicketListItem) -> str:
     mode = item.execution_mode.value if item.execution_mode else "-"
     assignee = item.assignee or "-"
     blocked_by = ",".join(item.blocked_by) if item.blocked_by else "-"
+    status_str = (
+        f"deferred:{item.until_target}"
+        if item.status == TicketStatus.DEFERRED and item.until_target
+        else item.status.value
+    )
     return (
-        f"{item.public_id} | {item.ticket_type.value} | {mode} | {item.status.value} | "
-        f"{assignee} | {blocked_by} | {item.title}"
+        f"{item.public_id} | {item.ticket_type.value} | {mode} | "
+        f"{status_str} | {assignee} | {blocked_by} | {item.title}"
     )
 
 

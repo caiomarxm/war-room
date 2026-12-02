@@ -13,7 +13,7 @@ class FogItemRow(SQLModel, table=True):
     __tablename__ = "fog_items"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('open','resolved')",
+            "status IN ('open','deferred','resolved')",
             name="ck_fog_items_status",
         ),
         Index("fog_items_status", "status"),
@@ -30,6 +30,9 @@ class FogItemRow(SQLModel, table=True):
         nullable=False,
         sa_column_kwargs={"server_default": sql_text("(datetime('now'))")},
     )
+    until_kind: str | None = Field(default=None, nullable=True)
+    until_target: str | None = Field(default=None, nullable=True)
+    deferred_at: str | None = Field(default=None, nullable=True)
 
 
 class FogTicketLinkRow(SQLModel, table=True):

@@ -57,3 +57,18 @@ class DestinationHistoryRow(SQLModel, table=True):
         nullable=False,
         sa_column_kwargs={"server_default": text("(datetime('now'))")},
     )
+
+
+class RoomPhaseRow(SQLModel, table=True):
+    """Registered phase registry for a war room (`room_phases`)."""
+
+    __tablename__ = "room_phases"
+
+    slug: str = Field(primary_key=True)
+    ord: int = Field(default=0, nullable=False)
+    description: str = Field(default="", nullable=False)
+    created_at: str = Field(
+        default="",
+        nullable=False,
+        sa_column_kwargs={"server_default": text("(datetime('now'))")},
+    )

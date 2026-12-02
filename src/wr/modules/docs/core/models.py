@@ -96,6 +96,7 @@ class DocOutlineResult(BaseModel):
         default=False,
         description="True when `wr read` returned an outline automatically because the doc exceeded the default cap.",
     )
+    links: LinksResult | None = Field(default=None, description="Optional graph links when `--links` is requested.")
 
 
 class DocSectionResult(BaseModel):
@@ -105,6 +106,7 @@ class DocSectionResult(BaseModel):
     doc_id: str = Field(description="Parent document slug.")
     title: str = Field(description="Parent document title.")
     section: Section = Field(description="Matched section content.")
+    links: LinksResult | None = Field(default=None, description="Optional graph links when `--links` is requested.")
 
 
 class DocFullResult(BaseModel):
@@ -117,15 +119,20 @@ class DocFullResult(BaseModel):
     status: DocStatus = Field(description="Document status.")
     body: str = Field(description="Full Markdown body text.")
     sections: list[SectionOutline] = Field(default_factory=list, description="Section outline summary.")
+    links: LinksResult | None = Field(default=None, description="Optional graph links when `--links` is requested.")
 
 
 class SearchHit(BaseModel):
-    """A single ranked retrieval match from FTS5 or ID/path boost search."""
+    """A single ranked retrieval match from FTS5 or ID/path boost search, hydrated from live rows."""
 
-    entity_kind: SearchEntityKind = Field(description="'section' or 'decision'.")
-    id: str = Field(description="Document ID (for sections) or Decision ID (for decisions).")
-    kind: SearchResultKind = Field(description="Doc kind ('research'|'note'|'design') or 'decision'.")
-    heading: str = Field(description="Section heading or decision topic.")
+    entity_kind: SearchEntityKind = Field(description="'section', 'decision', 'ticket', 'fog', or 'out'.")
+    id: str = Field(description="Entity identifier (doc_id, D#, ticket public_id, F#, or O#).")
+    kind: SearchResultKind = Field(description="Category label ('doc'|'decision'|'ticket'|'fog'|'out').")
+    doc_kind: DocKind | None = Field(default=None, description="Specific doc kind when entity_kind is 'section'.")
+    status: str = Field(default="", description="Live authority status of the entity.")
+    superseded_by: str | None = Field(default=None, description="Replacement decision ID if superseded.")
+    until_target: str | None = Field(default=None, description="Gate target when status is 'deferred'.")
+    heading: str = Field(description="Section heading, decision topic, or entity header.")
     gist: str = Field(description="Short summary snippet.")
     section_id: int | None = Field(default=None, description="Section ID when entity_kind is 'section'.")
     token_est: int = Field(default=0, description="Estimated tokens to read this hit.")
@@ -143,6 +150,7 @@ class SearchResult(BaseModel):
 
     query: str = Field(description="Original search query string.")
     kind_filter: SearchResultKind | None = Field(default=None, description="Optional kind filter applied.")
+    include_history: bool = Field(default=False, description="True when archived/closed/superseded hits are included.")
     hits: list[SearchHit] = Field(default_factory=list, description="Ordered search results.")
 
 

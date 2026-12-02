@@ -1,4 +1,4 @@
-"""Pydantic domain models for war rooms, phase history, resume, cleanse, backup, and export."""
+"""Pydantic domain models for war rooms, phases, resume, read, cleanse, backup, and export."""
 
 from __future__ import annotations
 
@@ -7,9 +7,22 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from wr.commons.types import CleanseMode, EntityKind
-from wr.modules.decisions.public import Decision, DecisionStub
+from wr.modules.decisions.public import Decision, DecisionReadResult, DecisionStub
+from wr.modules.docs.public import DocFullResult, DocOutlineResult, DocSectionResult, LinksResult
 from wr.modules.fog.public import FogStub
-from wr.modules.tickets.public import TicketStub
+from wr.modules.rules.public import Rule
+from wr.modules.tickets.public import TicketReadResult, TicketStub
+
+ReadEntityResult = (
+    DocFullResult | DocOutlineResult | DocSectionResult | DecisionReadResult | TicketReadResult | LinksResult
+)
+
+
+class BatchReadResult(BaseModel):
+    """Multi-target or range read response returned by `wr read <t1> <t2>` or `wr read D1..D5`."""
+
+    targets: list[str] = Field(default_factory=list, description="Original target arguments requested.")
+    items: list[ReadEntityResult] = Field(default_factory=list, description="Resolved entity read payloads in order.")
 
 
 class Room(BaseModel):
@@ -20,9 +33,37 @@ class Room(BaseModel):
     frontier: str = Field(default="", description="Current frontier notes (newline-delimited bullets).")
     phase: str = Field(default="explore", description="Current workflow phase name.")
     goal: str = Field(default="", description="Current active phase goal.")
-    notes: str = Field(default="", description="Standing room notes (not a doc).")
+    notes: str = Field(default="", description="Legacy notes field preserved for backward schema compatibility.")
     created_at: str = Field(description="UTC creation timestamp.")
     updated_at: str = Field(description="UTC last update timestamp.")
+
+
+class RoomPhaseInfo(BaseModel):
+    """Registered phase entry with current indicator and deferred item counts."""
+
+    slug: str = Field(description="Canonical phase slug.")
+    ord: int = Field(default=0, description="Phase display order.")
+    description: str = Field(default="", description="Optional phase description.")
+    is_current: bool = Field(default=False, description="True if this is the room's active phase.")
+    deferred_tickets: int = Field(default=0, description="Deferred tickets gated on this phase.")
+    deferred_fog: int = Field(default=0, description="Deferred fog items gated on this phase.")
+    created_at: str = Field(description="UTC registration timestamp.")
+
+
+class PhaseListResult(BaseModel):
+    """Registered phase list returned by `wr phase list`."""
+
+    slug: str = Field(description="Room slug.")
+    current_phase: str = Field(description="Current active phase slug.")
+    phases: list[RoomPhaseInfo] = Field(default_factory=list, description="Registered phases in order.")
+
+
+class PhasePlanResult(BaseModel):
+    """Confirmation returned by `wr phase plan`."""
+
+    slug: str = Field(description="Room slug.")
+    phase: RoomPhaseInfo = Field(description="Registered future phase.")
+    already_existed: bool = Field(default=False, description="True if the phase was already registered.")
 
 
 class PhaseTransition(BaseModel):
@@ -46,7 +87,7 @@ class RoomTarget(BaseModel):
 
 
 class InitRoomResult(BaseModel):
-    """Confirmation returned by `wr init`."""
+    """Confirmation returned by `wr room init`."""
 
     room: Room = Field(description="Initialized or existing room metadata.")
     db_path: str = Field(description="Path to the room's SQLite database.")
@@ -56,8 +97,17 @@ class InitRoomResult(BaseModel):
     warning: str | None = Field(default=None, description="Optional idempotency warning when room existed.")
 
 
+class RoomRenameResult(BaseModel):
+    """Confirmation returned after renaming a room directory and updating `room.slug`."""
+
+    old_slug: str = Field(description="Previous room slug.")
+    new_slug: str = Field(description="New room slug.")
+    room_dir: str = Field(description="New room directory path.")
+    db_path: str = Field(description="New SQLite database path.")
+
+
 class RoomSummary(BaseModel):
-    """Single-line summary for one war room returned by `wr list`."""
+    """Single-line summary for one war room returned by `wr room list`."""
 
     slug: str = Field(description="Room slug.")
     phase: str = Field(description="Current workflow phase.")
@@ -75,13 +125,24 @@ class RoomListResult(BaseModel):
 
 
 class PhaseSetResult(BaseModel):
-    """Confirmation returned after updating the room phase."""
+    """Confirmation returned after updating the room phase and auto-waking deferred items."""
 
     slug: str = Field(description="Room slug.")
     phase: str = Field(description="New current phase.")
     goal: str = Field(default="", description="Active goal.")
     note: str = Field(default="", description="Transition note recorded in phase_history.")
     transition_id: int = Field(description="ID of the newly inserted phase_history row.")
+    woken_tickets: list[str] = Field(default_factory=list, description="Deferred ticket IDs auto-woken by this phase.")
+    woken_fog: list[str] = Field(default_factory=list, description="Deferred fog IDs auto-woken by this phase.")
+
+
+class PhaseThawResult(BaseModel):
+    """Confirmation returned by `wr phase thaw <target>`."""
+
+    slug: str = Field(description="Room slug.")
+    target: str = Field(description="Thawed phase slug or ticket ID.")
+    woken_tickets: list[str] = Field(default_factory=list, description="Deferred ticket IDs woken to open.")
+    woken_fog: list[str] = Field(default_factory=list, description="Deferred fog IDs woken to open.")
 
 
 class PhaseHistoryResult(BaseModel):
@@ -100,13 +161,14 @@ class DestinationEntry(BaseModel):
 
 
 class RoomShowResult(BaseModel):
-    """Room metadata plus destination history for `wr room show`."""
+    """Room metadata plus destination history and active rules for `wr room show`."""
 
     room: Room = Field(description="Current room fields.")
     destination_history: list[DestinationEntry] = Field(
         default_factory=list,
         description="Chronological destination history.",
     )
+    rules: list[Rule] = Field(default_factory=list, description="Active room rules.")
 
 
 class ResumePayload(BaseModel):
@@ -114,7 +176,6 @@ class ResumePayload(BaseModel):
 
     slug: str = Field(description="Room slug.")
     destination: str = Field(default="", description="Room destination.")
-    notes: str = Field(default="", description="Standing room notes.")
     phase: str = Field(description="Current phase.")
     goal: str = Field(default="", description="Current phase goal.")
     frontier: list[str] = Field(default_factory=list, description="Up to 8 concise frontier bullets.")
@@ -124,6 +185,8 @@ class ResumePayload(BaseModel):
         default_factory=list,
         description="Active decision stubs (capped at 15 unless `wr resume --full`).",
     )
+    active_decision_total: int = Field(default=0, description="Total count of active decisions in the room.")
+    rules: list[Rule] = Field(default_factory=list, description="Active `all`-scoped room rules.")
     phase_history: list[PhaseTransition] = Field(
         default_factory=list,
         description="Recent phase transitions (capped at 3 unless `wr resume --full`).",
@@ -135,6 +198,12 @@ class ResumePayload(BaseModel):
     ready_afk_count: int = Field(default=0, description="Count of unblocked open AFK tickets ready to dispatch.")
     ready_hitl_count: int = Field(default=0, description="Count of unblocked open HITL tickets awaiting user input.")
     open_fog: list[FogStub] = Field(default_factory=list, description="Open fog items (capped unless --full).")
+    total_open_fog_count: int = Field(default=0, description="Total open fog items (never includes deferred).")
+    deferred_total_count: int = Field(default=0, description="Total deferred tickets + deferred fog items.")
+    deferred_by_target: dict[str, int] = Field(
+        default_factory=dict,
+        description="Counts of deferred tickets + fog grouped by gate target.",
+    )
     out_of_scope_count: int = Field(default=0, description="Count of out-of-scope entries.")
 
 
@@ -158,7 +227,7 @@ class PrototypeDiskItem(BaseModel):
 
 
 class CleanseReport(BaseModel):
-    """Outcome of `wr cleanse` across dry-run, DB archival, and explicit prototype disk pruning."""
+    """Outcome of `wr room cleanse` across dry-run, DB archival, and explicit prototype disk pruning."""
 
     slug: str = Field(description="Room slug.")
     mode: CleanseMode = Field(description="Execution mode ('dry_run', 'apply', or 'prune_prototypes').")
@@ -199,7 +268,7 @@ class BackupResult(BaseModel):
 
 
 class RoomExportPayload(BaseModel):
-    """Structured JSON snapshot returned by `wr export` (without `--design`)."""
+    """Structured JSON snapshot returned by `wr room export` (without `--design`)."""
 
     room: Room = Field(description="War-room metadata.")
     active_decisions: list[Decision] = Field(default_factory=list, description="All active decisions.")
@@ -207,7 +276,7 @@ class RoomExportPayload(BaseModel):
 
 
 class DesignExportResult(BaseModel):
-    """Confirmation returned by `wr export --design --out <path>`."""
+    """Confirmation returned by `wr room export --design --out <path>`."""
 
     slug: str = Field(description="Room slug.")
     doc_count: int = Field(description="Number of active design documents included.")

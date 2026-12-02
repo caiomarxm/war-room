@@ -87,6 +87,35 @@ class OutService:
         """Count out-of-scope entries for resume."""
         return out_repository.count_all(session)
 
+    def search_out(
+        self: OutService,
+        session: Session,
+        *,
+        query: str,
+        limit: int = 5,
+    ) -> list[object]:
+        """Search out-of-scope entries via FTS5 + O# boost with live hydration."""
+        from wr.commons.types import SearchEntityKind, SearchResultKind
+        from wr.modules.docs.public import RankedSearchHit, SearchHit
+
+        matches = out_repository.search_entries(session, raw_query=query, limit=limit)
+        return [
+            RankedSearchHit(
+                hit=SearchHit(
+                    entity_kind=SearchEntityKind.OUT,
+                    id=row.id,
+                    kind=SearchResultKind.OUT,
+                    status="out",
+                    heading=row.what,
+                    gist=row.why,
+                    section_id=None,
+                    token_est=max(1, (len(row.what) + len(row.why)) // 4),
+                ),
+                rank=rank,
+            )
+            for row, rank in matches
+        ]
+
     @staticmethod
     def _to_model(row: OutOfScopeRow) -> OutOfScopeEntry:
         """Convert persistence row to domain model."""

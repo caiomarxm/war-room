@@ -41,3 +41,19 @@ class DecisionRow(SQLModel, table=True):
         nullable=False,
         sa_column_kwargs={"server_default": text("(datetime('now'))")},
     )
+    valid_until: str | None = Field(default=None, nullable=True)
+    invalidated_at: str | None = Field(default=None, nullable=True)
+
+
+class DecisionTopicRow(SQLModel, table=True):
+    """Registered canonical decision topics (`decision_topics`)."""
+
+    __tablename__ = "decision_topics"
+
+    slug: str = Field(primary_key=True)
+    description: str = Field(default="", nullable=False)
+    created_at: str = Field(
+        default="",
+        nullable=False,
+        sa_column_kwargs={"server_default": text("(datetime('now'))")},
+    )

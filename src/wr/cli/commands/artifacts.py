@@ -1,4 +1,4 @@
-"""Thin CLI handlers for artifacts and prototypes: `artifact add|freeze|archive`."""
+"""Thin CLI handlers for room-scoped artifacts: `room artifact add|freeze|archive`."""
 
 from __future__ import annotations
 
@@ -16,38 +16,22 @@ from wr.modules.artifacts.public import Artifact, ArtifactCreateInput, artifact_
 from wr.modules.rooms.public import cleanse_service
 
 
-def register_artifact_commands(
-    subparsers: argparse._SubParsersAction[ActionableArgumentParser],
+def register_room_artifact_subcommand(
+    room_subparsers: argparse._SubParsersAction[ActionableArgumentParser],
 ) -> None:
-    """Register `artifact` (add, freeze, archive) subparsers."""
+    """Register `room artifact` (add, freeze, archive) subparsers."""
     shared = build_shared_flags_parser(suppress_defaults=True)
 
-    p_artifact = subparsers.add_parser(
+    p_artifact = room_subparsers.add_parser(
         "artifact",
+        help="Register, freeze, or archive disk paths",
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Register, freeze, or safely archive disk artifacts and prototypes.",
-        epilog=(
-            "Examples:\n"
-            '  wr artifact add prototypes/bench -r alpha --kind prototype --ticket probe --note "FTS5 bench"\n'
-            "  wr artifact freeze artifacts-arch-txt -r alpha\n"
-            "  wr artifact archive prototypes-old -r alpha"
-        ),
     )
     art_sub = p_artifact.add_subparsers(dest="artifact_cmd", metavar="<action>", required=True)
 
-    p_add = art_sub.add_parser(
-        "add",
-        help="Register a prototype or artifact path (optional --file copy)",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Register a path under prototypes/ or artifacts/ (optionally copying --file).",
-        epilog=(
-            "Examples:\n"
-            '  wr artifact add prototypes/bench -r alpha --kind prototype --ticket probe --note "Latency test"\n'
-            '  wr artifact add artifacts/diagram.svg -r alpha --kind artifact --file /tmp/diagram.svg --note "Arch"'
-        ),
-    )
+    p_add = art_sub.add_parser("add", help="Register a path (deduped by rel_path)", parents=[shared])
     p_add.add_argument("rel_path", help="Relative path under prototypes/ or artifacts/.")
     p_add.add_argument(
         "--kind",
@@ -55,44 +39,22 @@ def register_artifact_commands(
         choices=[item.value for item in ArtifactKind],
         help="Category ('prototype' or 'artifact').",
     )
-    p_add.add_argument("--ticket", dest="ticket_id", default=None, help="Link this artifact to a ticket public_id.")
-    p_add.add_argument("--note", default="", help="Short description of the artifact or prototype.")
-    p_add.add_argument("--file", dest="source_file", default=None, help="Optional local file to copy into the room.")
+    p_add.add_argument("--ticket", dest="ticket_id", default=None, help="Link to a ticket public_id.")
+    p_add.add_argument("--note", default="", help="Short description.")
+    p_add.add_argument("--file", dest="source_file", default=None, help="Local file to copy into the room.")
     p_add.set_defaults(handler=handle_artifact_add)
 
-    p_freeze = art_sub.add_parser(
-        "freeze",
-        help="Mark an artifact or prototype as frozen (protected from cleanse)",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Mark an artifact or prototype as frozen (permanently protected from cleanse).",
-        epilog=(
-            "Examples:\n"
-            "  wr artifact freeze artifacts-arch-txt -r alpha\n"
-            "  wr artifact freeze artifacts/arch.txt -r alpha --json"
-        ),
-    )
-    p_freeze.add_argument("identifier", help="Artifact ID or relative path to freeze.")
+    p_freeze = art_sub.add_parser("freeze", help="Protect an artifact from cleanse", parents=[shared])
+    p_freeze.add_argument("identifier", help="Artifact ID or relative path.")
     p_freeze.set_defaults(handler=handle_artifact_freeze)
 
-    p_archive = art_sub.add_parser(
-        "archive",
-        help="Archive an unprotected artifact (fails closed if protected)",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Archive an artifact only when cleanse reachability allows (fails closed if protected).",
-        epilog=(
-            "Examples:\n"
-            "  wr artifact archive artifacts-draft-txt -r alpha\n"
-            "  wr artifact archive prototypes/old -r alpha --json"
-        ),
-    )
-    p_archive.add_argument("identifier", help="Artifact ID or relative path to archive.")
+    p_archive = art_sub.add_parser("archive", help="Archive an unprotected artifact", parents=[shared])
+    p_archive.add_argument("identifier", help="Artifact ID or relative path.")
     p_archive.set_defaults(handler=handle_artifact_archive)
 
 
 def handle_artifact_add(args: argparse.Namespace) -> int:
-    """Handle `wr artifact add` by calling `artifact_service.add_artifact`."""
+    """Handle `wr room artifact add` by calling `artifact_service.add_artifact`."""
     payload = ArtifactCreateInput(
         rel_path=args.rel_path,
         kind=ArtifactKind(args.kind),
@@ -109,12 +71,12 @@ def handle_artifact_add(args: argparse.Namespace) -> int:
         artifact,
         human_text=_format_artifact_human("Registered", artifact),
         command_key="default",
-        next_cmd=f"wr links {artifact.artifact_id}",
+        next_cmd=f"wr read {artifact.artifact_id} --links",
     )
 
 
 def handle_artifact_freeze(args: argparse.Namespace) -> int:
-    """Handle `wr artifact freeze <id>` by setting status to frozen."""
+    """Handle `wr room artifact freeze <id>`."""
     artifact = run_with_room_session(
         args,
         lambda session, _t, _s: artifact_service.freeze_artifact(session, args.identifier),
@@ -124,12 +86,12 @@ def handle_artifact_freeze(args: argparse.Namespace) -> int:
         artifact,
         human_text=_format_artifact_human("Frozen", artifact),
         command_key="default",
-        next_cmd=f"wr links {artifact.artifact_id}",
+        next_cmd=f"wr read {artifact.artifact_id} --links",
     )
 
 
 def handle_artifact_archive(args: argparse.Namespace) -> int:
-    """Handle `wr artifact archive <id>` by delegating reachability-checked archival to `cleanse_service`."""
+    """Handle `wr room artifact archive <id>` with reachability check."""
     artifact = run_with_room_session(
         args,
         lambda session, _t, _s: cleanse_service.archive_artifact_if_unprotected(session, args.identifier),
@@ -139,7 +101,7 @@ def handle_artifact_archive(args: argparse.Namespace) -> int:
         artifact,
         human_text=_format_artifact_human("Archived", artifact),
         command_key="default",
-        next_cmd="wr cleanse --dry-run",
+        next_cmd="wr room cleanse --dry-run",
     )
 
 

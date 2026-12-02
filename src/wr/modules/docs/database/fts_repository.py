@@ -1,4 +1,4 @@
-"""Repository isolating document section FTS5 Porter full-text and ID/path boost queries."""
+"""Repository isolating document section FTS5 Porter nomination + live authority hydration."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import re
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from wr.commons.markdown import build_fts_match_expression
-from wr.commons.types import DocKind, SearchEntityKind, SearchResultKind
+from wr.commons.types import DocKind, DocStatus, SearchEntityKind, SearchResultKind
+from wr.modules.docs.database.tables import DocRow, SectionRow
 
 _DOC_KIND_PREFIXES: frozenset[str] = frozenset(kind.value for kind in DocKind)
 _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9._/-]{3,}")
@@ -18,11 +19,13 @@ _IDENTIFIER_CHAR_RE = re.compile(r"[/_\-\d]")
 
 
 class RawSearchMatch(BaseModel):
-    """Persistence-layer section search hit returned by FTS5 and ID/path boost queries."""
+    """Persistence-layer section search hit hydrated from live `docs` and `sections` rows."""
 
     entity_kind: SearchEntityKind = Field(description="Entity category ('section').")
     entity_id: str = Field(description="Document ID for the matched section.")
-    kind: SearchResultKind = Field(description="Doc kind ('research', 'note', or 'design').")
+    kind: SearchResultKind = Field(default=SearchResultKind.DOC, description="Category ('doc').")
+    doc_kind: DocKind = Field(description="Doc kind ('research', 'note', or 'design').")
+    status: str = Field(default="active", description="Live document status.")
     heading: str = Field(description="Section heading text.")
     gist: str = Field(description="Short section summary line.")
     section_id: int | None = Field(default=None, description="Section primary key.")
@@ -31,7 +34,7 @@ class RawSearchMatch(BaseModel):
 
 
 class FtsRepository:
-    """Stateless repository encapsulating document section FTS5 BM25 and ID/path boost queries."""
+    """Stateless repository nominating document sections via FTS5/boost and hydrating live rows."""
 
     def search_sections(
         self: FtsRepository,
@@ -40,42 +43,45 @@ class FtsRepository:
         raw_query: str,
         kind: DocKind | None = None,
         limit: int = 5,
+        include_history: bool = False,
     ) -> list[RawSearchMatch]:
-        """Search active document sections combining ID/path boosts with Porter FTS5 BM25."""
+        """Nominate sections via path-boost + Porter FTS5 BM25, then hydrate live authority rows."""
         cleaned = raw_query.strip()
         if not cleaned:
             return []
 
-        boosted = self._find_path_boosted_sections(session, cleaned, kind=kind, limit=limit)
-        fts_hits = self._find_fts_sections(session, cleaned, kind=kind, limit=limit * 5)
+        candidate_ranks: dict[int, float] = {}
+        for section_id, rank in self._nominate_path_boosted(session, cleaned, limit=limit * 5):
+            if section_id not in candidate_ranks or rank < candidate_ranks[section_id]:
+                candidate_ranks[section_id] = rank
+        for section_id, rank in self._nominate_fts(session, cleaned, limit=limit * 5):
+            if section_id not in candidate_ranks or rank < candidate_ranks[section_id]:
+                candidate_ranks[section_id] = rank
 
-        merged: dict[int, RawSearchMatch] = {}
-        for hit in boosted + fts_hits:
-            if hit.section_id is None:
-                continue
-            existing = merged.get(hit.section_id)
-            if existing is None or hit.rank < existing.rank:
-                merged[hit.section_id] = hit
+        if not candidate_ranks:
+            return []
 
-        ordered = sorted(merged.values(), key=lambda item: (item.rank, item.entity_id, item.section_id or 0))
-        return ordered[:limit]
+        return self._hydrate_live_sections(
+            session,
+            candidate_ranks=candidate_ranks,
+            kind=kind,
+            include_history=include_history,
+            limit=limit,
+        )
 
-    def _find_path_boosted_sections(
+    def _nominate_path_boosted(
         self: FtsRepository,
         session: Session,
         raw_query: str,
         *,
-        kind: DocKind | None,
         limit: int,
-    ) -> list[RawSearchMatch]:
-        """Rank sections whose `doc_id` matches query identifiers or path fragments first."""
+    ) -> list[tuple[int, float]]:
+        """Nominate section IDs whose `doc_id` matches query identifiers or path fragments."""
         tokens = self._extract_path_boost_tokens(raw_query)
         if not tokens:
             return []
 
-        results: list[RawSearchMatch] = []
-        kind_clause = "AND d.kind = :kind" if kind is not None else ""
-
+        nominated: list[tuple[int, float]] = []
         for token in tokens:
             is_identifier_like = bool(_IDENTIFIER_CHAR_RE.search(token))
             match_clause = (
@@ -83,19 +89,10 @@ class FtsRepository:
                 if is_identifier_like
                 else "(d.doc_id = :exact OR d.doc_id LIKE :suffix)"
             )
-            params: dict[str, object] = {
-                "exact": token,
-                "suffix": f"%/{token}",
-                "contains": f"%{token}%",
-                "limit": limit,
-            }
-            if kind is not None:
-                params["kind"] = kind.value
-
             rows = (
                 session.execute(
                     text(f"""
-                    SELECT s.id, s.doc_id, d.kind, s.heading, s.gist, s.token_est,
+                    SELECT s.id,
                            CASE
                              WHEN d.doc_id = :exact THEN -5000.0
                              WHEN d.doc_id LIKE :suffix THEN -3000.0
@@ -103,54 +100,47 @@ class FtsRepository:
                            END AS rank
                     FROM sections s
                     JOIN docs d ON d.doc_id = s.doc_id
-                    WHERE d.status = 'active'
-                      {kind_clause}
-                      AND {match_clause}
+                    WHERE {match_clause}
                     ORDER BY rank, s.ord
                     LIMIT :limit
                     """),
-                    params,
+                    {
+                        "exact": token,
+                        "suffix": f"%/{token}",
+                        "contains": f"%{token}%",
+                        "limit": limit,
+                    },
                 )
                 .mappings()
                 .all()
             )
-            results.extend(self._map_section_rows(rows))
-        return results
+            for row in rows:
+                nominated.append((int(row["id"]), float(row["rank"])))
+        return nominated
 
-    def _find_fts_sections(
+    def _nominate_fts(
         self: FtsRepository,
         session: Session,
         raw_query: str,
         *,
-        kind: DocKind | None,
         limit: int,
-    ) -> list[RawSearchMatch]:
-        """Run a Porter-stemmed FTS5 BM25 query against `sections_fts`."""
+    ) -> list[tuple[int, float]]:
+        """Nominate section IDs via Porter-stemmed FTS5 BM25 against `sections_fts`."""
         match_expr = build_fts_match_expression(raw_query)
         if not match_expr:
             return []
 
-        kind_clause = "AND d.kind = :kind" if kind is not None else ""
-        params: dict[str, object] = {"match_expr": match_expr, "limit": limit}
-        if kind is not None:
-            params["kind"] = kind.value
-
         try:
             rows = (
                 session.execute(
-                    text(f"""
-                    SELECT s.id, s.doc_id, d.kind, s.heading, s.gist, s.token_est,
-                           bm25(sections_fts) AS rank
+                    text("""
+                    SELECT rowid AS section_id, bm25(sections_fts) AS rank
                     FROM sections_fts
-                    JOIN sections s ON s.id = sections_fts.rowid
-                    JOIN docs d ON d.doc_id = s.doc_id
                     WHERE sections_fts MATCH :match_expr
-                      AND d.status = 'active'
-                      {kind_clause}
-                    ORDER BY rank, s.ord
+                    ORDER BY rank
                     LIMIT :limit
                     """),
-                    params,
+                    {"match_expr": match_expr, "limit": limit},
                 )
                 .mappings()
                 .all()
@@ -158,7 +148,51 @@ class FtsRepository:
         except OperationalError:
             return []
 
-        return self._map_section_rows(rows)
+        return [(int(row["section_id"]), float(row["rank"])) for row in rows]
+
+    def _hydrate_live_sections(
+        self: FtsRepository,
+        session: Session,
+        *,
+        candidate_ranks: dict[int, float],
+        kind: DocKind | None,
+        include_history: bool,
+        limit: int,
+    ) -> list[RawSearchMatch]:
+        """Re-read live `sections` and `docs` rows and apply live visibility/kind filters."""
+        section_ids = list(candidate_ranks.keys())
+        stmt = (
+            select(SectionRow, DocRow)
+            .join(DocRow, DocRow.doc_id == SectionRow.doc_id)
+            .where(SectionRow.id.in_(section_ids))
+        )
+        pairs = list(session.exec(stmt).all())
+
+        hydrated: list[RawSearchMatch] = []
+        for sec, doc in pairs:
+            if sec.id is None:
+                continue
+            if not include_history and doc.status != DocStatus.ACTIVE.value:
+                continue
+            if kind is not None and doc.kind != kind.value:
+                continue
+            hydrated.append(
+                RawSearchMatch(
+                    entity_kind=SearchEntityKind.SECTION,
+                    entity_id=doc.doc_id,
+                    kind=SearchResultKind.DOC,
+                    doc_kind=DocKind(doc.kind),
+                    status=doc.status,
+                    heading=sec.heading,
+                    gist=sec.gist,
+                    section_id=int(sec.id),
+                    token_est=int(sec.token_est),
+                    rank=candidate_ranks[int(sec.id)],
+                )
+            )
+
+        hydrated.sort(key=lambda item: (item.rank, item.entity_id, item.section_id or 0))
+        return hydrated[:limit]
 
     @staticmethod
     def _extract_path_boost_tokens(raw_query: str) -> list[str]:
@@ -170,23 +204,6 @@ class FtsRepository:
                 continue
             candidates.append(cleaned)
         return candidates
-
-    @staticmethod
-    def _map_section_rows(rows: list[object]) -> list[RawSearchMatch]:
-        """Convert raw SQL mapping rows into typed `RawSearchMatch` models."""
-        return [
-            RawSearchMatch(
-                entity_kind=SearchEntityKind.SECTION,
-                entity_id=row["doc_id"],
-                kind=SearchResultKind(row["kind"]),
-                heading=row["heading"],
-                gist=row["gist"],
-                section_id=int(row["id"]),
-                token_est=int(row["token_est"]),
-                rank=float(row["rank"]),
-            )
-            for row in rows
-        ]
 
 
 fts_repository = FtsRepository()

@@ -14,6 +14,7 @@ COMMAND_TOKEN_CAPS: dict[str, int] = {
     "search": 500,
     "ready": 500,
     "claim": 400,
+    "read": 1500,
     "default": 400,
 }
 
@@ -45,6 +46,11 @@ _TRIMMABLE_LIST_KEYS: tuple[str, ...] = (
     "entries",
     "items",
     "destination_history",
+    "rules",
+    "topics",
+    "phases",
+    "decisions",
+    "conflicts",
 )
 
 # Order in which verbose string fields are shortened if list trimming alone is not enough.

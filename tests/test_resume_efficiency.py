@@ -1,365 +1,132 @@
-"""Tests for resume-efficiency CLI ergonomics: notes read, --full text, doc list, read auto-outline, grill context."""
+"""Efficiency tests for `wr resume` and `wr grill` token budgets."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-import pytest
-
-from tests.test_cli_inprocess import _invoke
+from tests.conftest import invoke_wr, run_wr
 
 
-def test_room_notes_read_and_show_full(
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """`wr room notes` reads when text is omitted; `wr room show` previews notes and honors `--full`."""
-    _invoke(
-        ["init", "notes-room", "--destination", "Ship fast"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
+def _seed_heavy_room(wr_home: Path, room: str) -> None:
+    def _ok(args: list[str], stdin: str | None = None) -> None:
+        res = invoke_wr(args, wr_home=wr_home, input_text=stdin)
+        assert res.exit_code == 0, f"seed failed {args}: {res.stderr}"
 
-    code, out, _ = _invoke(
-        ["room", "notes", "-r", "notes-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "(no notes" in out
+    _ok(["room", "init", room, "--destination", "Build high-throughput indexing engine"])
+    _ok(["rule", "add", "Keep stdout compact and deterministic.", "-r", room])
 
-    long_notes = "Standing note line. " * 25 + "TAIL_MARKER"
-    code, out, _ = _invoke(
-        ["room", "notes", "-r", "notes-room", long_notes],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Updated notes" in out
-
-    code, out, _ = _invoke(
-        ["room", "notes", "-r", "notes-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "TAIL_MARKER" in out
-
-    code, out, _ = _invoke(
-        ["room", "notes", "-r", "notes-room", "--json", "--full"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "TAIL_MARKER" in json.loads(out)["notes"]
-
-    code, out, _ = _invoke(
-        ["room", "show", "-r", "notes-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "wr room notes -r notes-room" in out and "TAIL_MARKER" not in out
-
-    code, out, _ = _invoke(
-        ["room", "show", "-r", "notes-room", "--full"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "TAIL_MARKER" in out
-
-
-def test_resume_compact_breakdown_and_text_full(
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """`wr resume` shows ticket type/mode & ready counts, omits unset frontier, and expands on `--full`."""
-    long_notes = "Context bullet " * 15 + "FULL_NOTE_END"
-    _invoke(
-        ["init", "res-room", "--destination", "Long unique destination string", "--notes", long_notes],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        ["ticket", "add", "-r", "res-room", "--id", "t-afk", "--title", "AFK task", "--type", "research"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        ["ticket", "add", "-r", "res-room", "--id", "t-hitl", "--title", "HITL question", "--type", "grilling"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    for idx in range(1, 7):
-        _invoke(
-            ["fog", "add", "-r", "res-room", f"Fog unknown #{idx} with detail"],
-            wr_home=wr_home,
-            monkeypatch=monkeypatch,
-            capsys=capsys,
+    # 20 long research docs
+    for idx in range(20):
+        body = (
+            f"## Context\nDetailed research document #{idx} covering SQLite WAL concurrency, "
+            f"checkpoint intervals, page sizes, and mmap tuning. " + ("detail " * 80) + "\n\n"
+            f"## Benchmarks\nMeasured throughput for run #{idx}: 12,000 queries/sec. " + ("metric " * 80) + "\n"
+        )
+        _ok(
+            [
+                "doc",
+                "add",
+                f"research/topic-{idx:02d}",
+                "--kind",
+                "research",
+                "--title",
+                f"Research topic {idx:02d}",
+                "--stdin",
+                "-r",
+                room,
+            ],
+            stdin=body,
         )
 
-    code, out, _ = _invoke(["resume", "-r", "res-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0
-    assert "Frontier:" not in out
-    assert out.count("Long unique destination string") == 1
-    assert "ready: 1 afk, 1 hitl" in out
-    assert "wr room notes -r res-room" in out
-    assert "FULL_NOTE_END" not in out
-    assert "Fog unknown #6" not in out
+    # 30 decisions
+    for idx in range(30):
+        _ok(
+            [
+                "decision",
+                "add",
+                f"Decision {idx:02d}: keep storage invariant #{idx} enforced",
+                "--detail",
+                f"Extended rationale for decision #{idx}. " + ("rationale " * 40),
+                "--topic",
+                f"topic-{idx % 5}",
+                "--new-topic",
+                "-r",
+                room,
+            ]
+        )
 
-    code, full_out, _ = _invoke(
-        ["resume", "-r", "res-room", "--full"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    assert "FULL_NOTE_END" in full_out
-    assert "Fog unknown #6" in full_out
-    assert "t-afk" in full_out and "t-hitl" in full_out
+    # 12 open fog items
+    for idx in range(12):
+        _ok(["fog", "add", f"Open fog question #{idx} about edge case {idx}", "-r", room])
 
-
-def test_doc_list_and_read_auto_outline(
-    wr_home: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """`wr doc list` lists active/filtered/archived docs; `wr read` auto-outlines long docs unless `--full`."""
-    _invoke(["init", "doc-room", "--destination", "Docs"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-
-    short_md = tmp_path / "short.md"
-    short_md.write_text("## Summary\nShort body content.\n", encoding="utf-8")
-    long_md = tmp_path / "long.md"
-    long_body = (
-        "## Section One\n"
-        + ("Detailed paragraph text for benchmark. " * 60)
-        + "\n\n## Section Two\nIntro paragraph for section two.\n\nSecond paragraph with TAIL_SEC2.\n"
-    )
-    long_md.write_text(long_body, encoding="utf-8")
-
-    _invoke(
-        [
-            "doc",
-            "add",
-            "-r",
-            "doc-room",
-            "--doc-id",
-            "notes/short",
-            "--kind",
-            "note",
-            "--title",
-            "Short",
-            "--file",
-            str(short_md),
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        [
-            "doc",
-            "add",
-            "-r",
-            "doc-room",
-            "--doc-id",
-            "research/long",
-            "--kind",
-            "research",
-            "--title",
-            "Long",
-            "--file",
-            str(long_md),
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        [
-            "doc",
-            "add",
-            "-r",
-            "doc-room",
-            "--doc-id",
-            "notes/old",
-            "--kind",
-            "note",
-            "--title",
-            "Old",
-            "--file",
-            str(short_md),
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(["doc", "archive", "-r", "doc-room", "notes/old"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-
-    # `wr doc list` active only, --kind filter, --all, and --json
-    code, out, _ = _invoke(["doc", "list", "-r", "doc-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "notes/short" in out and "research/long" in out and "notes/old" not in out
-
-    code, out, _ = _invoke(
-        ["doc", "list", "-r", "doc-room", "--kind", "research"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "research/long" in out and "notes/short" not in out
-
-    code, out, _ = _invoke(
-        ["doc", "list", "-r", "doc-room", "--all"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "notes/old [note/archived]" in out
-
-    code, out, _ = _invoke(
-        ["doc", "list", "-r", "doc-room", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and len(json.loads(out)["docs"]) == 2
-
-    # Short doc reads full body directly
-    code, out, _ = _invoke(
-        ["read", "notes/short", "-r", "doc-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "Short body content." in out and "auto-outlined" not in out
-
-    # Long doc auto-outlines by default
-    code, out, _ = _invoke(
-        ["read", "research/long", "-r", "doc-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "auto-outlined" in out and "Section Two" in out and "TAIL_SEC2" not in out
-
-    # `--full` prints full body for long doc
-    code, out, _ = _invoke(
-        ["read", "research/long", "-r", "doc-room", "--full"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "TAIL_SEC2" in out and "auto-outlined" not in out
-
-    # `--section` still jumps straight to the section
-    code, out, _ = _invoke(
-        ["read", "research/long", "-r", "doc-room", "--section", "Section Two"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "TAIL_SEC2" in out
-
-
-def test_grill_inlines_linked_decisions_and_sections(
-    wr_home: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """`wr grill` renders linked decisions (with detail), linked doc sections, and deduplicates decision hits."""
-    _invoke(
-        ["init", "grill-room", "--destination", "Design API"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-
-    detail_tail = "RATIONALE_TAIL_MARKER"
-    long_detail = ("Validation lives at the HTTP boundary so the core model stays agnostic. " * 4) + detail_tail
-    _invoke(
-        [
-            "decide",
-            "-r",
-            "grill-room",
-            "--summary",
-            "Task inputs stay separate from labels",
-            "--detail",
-            long_detail,
-            "--topic",
-            "inputs",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-
-    doc_file = tmp_path / "inputs.md"
-    doc_file.write_text(
-        "## Submit contract\nLinked evidence for t-inputs and D1.\n",
-        encoding="utf-8",
-    )
-    _invoke(
-        [
-            "doc",
-            "add",
-            "-r",
-            "grill-room",
-            "--doc-id",
-            "research/inputs",
-            "--kind",
-            "research",
-            "--title",
-            "Inputs research",
-            "--file",
-            str(doc_file),
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
+    # 10 open tickets (mix of afk/hitl, including a grilling ticket)
+    for idx in range(1, 10):
+        _ok(
+            [
+                "ticket",
+                "add",
+                f"{idx:02d}",
+                "--type",
+                "research",
+                "--title",
+                f"Research task {idx:02d}",
+                "--question",
+                f"Question {idx:02d}",
+                "-r",
+                room,
+            ]
+        )
+    _ok(
         [
             "ticket",
             "add",
-            "-r",
-            "grill-room",
-            "--id",
-            "t-inputs",
-            "--title",
-            "Mandatory process inputs",
+            "10",
             "--type",
             "grilling",
+            "--title",
+            "Pick SQLite WAL checkpoint strategy",
             "--question",
-            "Which fields are required given D1 and research/inputs?",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
+            "Should we run PASSIVE or TRUNCATE checkpoints on close?",
+            "-r",
+            room,
+        ]
     )
 
-    code, out, _ = _invoke(
-        ["grill", "-r", "grill-room", "--ticket", "t-inputs"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    assert "Linked decisions (1):" in out
-    assert "D1 (inputs): Task inputs stay separate from labels" in out
-    assert detail_tail not in out  # truncated at 200 chars in default mode
-    assert "Linked sections (1):" in out
-    assert "research/inputs #0" in out
-    assert "hit: D1 |" not in out  # deduplicated against linked_decisions
 
-    # `--full` expands untruncated linked decision detail in text mode
-    code, full_out, _ = _invoke(
-        ["grill", "-r", "grill-room", "--ticket", "t-inputs", "--full"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and detail_tail in full_out
+def test_resume_stays_compact_even_on_heavy_room(wr_home: Path) -> None:
+    """`wr resume` text output must stay under 2,500 chars (~600 tokens) even with 20 docs and 30 decisions."""
+    room = "heavy-room"
+    _seed_heavy_room(wr_home, room)
 
-    # `--json --full` exposes linked_decisions array cleanly
-    code, json_out, _ = _invoke(
-        ["grill", "-r", "grill-room", "--ticket", "t-inputs", "--json", "--full"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    payload = json.loads(json_out)
-    assert code == 0
-    assert [dec["id"] for dec in payload["linked_decisions"]] == ["D1"]
-    assert payload["linked_sections"][0]["doc_id"] == "research/inputs"
+    res = run_wr(["resume", "-r", room], wr_home=wr_home)
+    assert res.returncode == 0
+    compact_text = res.stdout
+    assert len(compact_text) < 2500, f"resume output too large ({len(compact_text)} chars):\n{compact_text}"
+    assert "Decisions (30):" in compact_text
+    assert "Fog open (4 of 12):" in compact_text
+    assert "[topic-" in compact_text
+
+    # --full returns all 30 decisions and 12 fog items in JSON
+    full_res = run_wr(["resume", "--full", "-r", room, "--json"], wr_home=wr_home)
+    assert full_res.returncode == 0
+    full_json = json.loads(full_res.stdout)
+    assert len(full_json["active_decisions"]) == 30
+    assert len(full_json["open_fog"]) == 12
+
+
+def test_grill_pack_stays_focused_on_heavy_room(wr_home: Path) -> None:
+    """`wr grill <ticket>` returns bounded evidence (~2,000 chars target) instead of dumping all 20 docs."""
+    room = "heavy-grill"
+    _seed_heavy_room(wr_home, room)
+
+    grill_res = run_wr(["grill", "10", "-r", room], wr_home=wr_home)
+    assert grill_res.returncode == 0
+    grill_text = grill_res.stdout
+    assert "Pick SQLite WAL checkpoint strategy" in grill_text
+    assert len(grill_text) < 2500, f"grill output too large ({len(grill_text)} chars)"
+
+    grill_json_res = run_wr(["grill", "10", "-r", room, "--json"], wr_home=wr_home)
+    assert grill_json_res.returncode == 0
+    grill_json = json.loads(grill_json_res.stdout)
+    assert len(grill_json["search_hits"]) <= 5

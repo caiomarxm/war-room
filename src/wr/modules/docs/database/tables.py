@@ -59,7 +59,7 @@ class LinkRow(SQLModel, table=True):
     __tablename__ = "links"
     __table_args__ = (
         CheckConstraint(
-            "link_type IN ('ref','blocks','evidence','supersedes','artifact')",
+            "link_type IN ('ref','blocks','evidence','supersedes','artifact','contradicts')",
             name="ck_links_type",
         ),
         UniqueConstraint("src_kind", "src_id", "dst_kind", "dst_id", "link_type", name="uq_links_edge"),

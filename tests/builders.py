@@ -62,7 +62,9 @@ def build_decision(
     summary: str = "Use SQLite WAL mode",
     detail: str = "Fast single-file persistence.",
     topic: str = "storage",
+    new_topic: bool = True,
     ticket_public_id: str | None = None,
+    contradicts: list[str] | None = None,
 ) -> Decision:
     """Create and flush a real decision via `decision_service.record_decision`."""
     return decision_service.record_decision(
@@ -71,7 +73,9 @@ def build_decision(
             summary=summary,
             detail=detail,
             topic=topic,
+            new_topic=new_topic,
             ticket_public_id=ticket_public_id,
+            contradicts=contradicts or [],
         ),
     )
 

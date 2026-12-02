@@ -23,32 +23,15 @@ def register_out_commands(
         parents=[shared],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Record work ruled past the room destination.",
-        epilog=(
-            "Examples:\n"
-            '  wr out add -r alpha "Company memory platform" --why "Local workflow only"\n'
-            "  wr out list -r alpha"
-        ),
     )
     out_sub = p_out.add_subparsers(dest="out_cmd", metavar="<action>", required=True)
 
-    p_add = out_sub.add_parser(
-        "add",
-        help="Add an out-of-scope entry",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=('Examples:\n  wr out add -r alpha "Company wiki" --why "Local workflow only"'),
-    )
+    p_add = out_sub.add_parser("add", help="Add an out-of-scope entry", parents=[shared])
     p_add.add_argument("what", help="What is out of scope.")
     p_add.add_argument("--why", required=True, help="Why it is out of scope.")
     p_add.set_defaults(handler=handle_out_add)
 
-    p_list = out_sub.add_parser(
-        "list",
-        help="List out-of-scope entries",
-        parents=[shared],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Examples:\n  wr out list -r alpha\n  wr out list -r alpha --json --full",
-    )
+    p_list = out_sub.add_parser("list", help="List out-of-scope entries", parents=[shared])
     p_list.set_defaults(handler=handle_out_list)
 
 

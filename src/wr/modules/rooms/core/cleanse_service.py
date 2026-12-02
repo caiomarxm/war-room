@@ -266,7 +266,7 @@ class CleanseService:
         seeds.update(
             (EntityKind.TICKET, ticket.public_id)
             for ticket in tickets
-            if ticket.status in (TicketStatus.OPEN, TicketStatus.IN_PROGRESS)
+            if ticket.status in (TicketStatus.OPEN, TicketStatus.IN_PROGRESS, TicketStatus.DEFERRED)
         )
         seeds.update(
             (EntityKind.DECISION, decision.id) for decision in decisions if decision.status == DecisionStatus.ACTIVE

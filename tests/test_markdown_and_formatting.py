@@ -14,6 +14,7 @@ from wr.commons.markdown import (
     extract_first_gist,
     extract_markdown_links,
     extract_query_keywords,
+    normalize_slug,
     slugify_identifier,
     split_markdown_sections,
 )
@@ -94,6 +95,9 @@ def test_fts_expression_keywords_slugs_and_sizes() -> None:
     assert build_fts_match_expression("   ") == ""
     assert "tokenizer" in extract_query_keywords("Which SQLite tokenizer should wr use?")
     assert slugify_identifier("  Hello, World! 2026  ") == "hello-world-2026"
+    assert normalize_slug("  API / Auth_Flow & v2  ") == "api-auth-flow-v2"
+    assert normalize_slug("Architecture") == "architecture"
+    assert normalize_slug("  ---  ") == ""
     assert extract_first_gist("\n---\n- Bullet summary\n") == "Bullet summary"
     assert format_byte_size(512) == "512 B"
     assert format_byte_size(2048).endswith("KB")

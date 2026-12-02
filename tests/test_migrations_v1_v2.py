@@ -78,24 +78,25 @@ def test_v1_chart_ticket_migrates_to_task_afk(tmp_path: Path) -> None:
     try:
         ensure_database_ready(engine)
         with Session(engine) as session:
-            assert meta_repository.get_value(session, "schema_version") == "2"
+            assert meta_repository.get_value(session, "schema_version") == "3"
             row = session.exec(select(TicketRow).where(TicketRow.public_id == "01")).one()
             assert row.ticket_type == "task"
             assert row.execution_mode == "afk"
     finally:
         engine.dispose()
 
-    ddl = (
-        sqlite3.connect(db_path)
-        .execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tickets'")
-        .fetchone()[0]
-    )
+    conn = sqlite3.connect(db_path)
+    try:
+        ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tickets'").fetchone()[0]
+    finally:
+        conn.close()
     assert "'task'" in ddl
+    assert "'deferred'" in ddl
     assert "'chart'" not in ddl
 
 
 def test_v1_migration_is_idempotent(tmp_path: Path) -> None:
-    """Second `ensure_database_ready` is a no-op after v1→v2."""
+    """Second `ensure_database_ready` is a no-op after v1→v3."""
     db_path = tmp_path / "warroom.db"
     _create_v1_chart_db(db_path)
     engine = create_war_room_engine(db_path)
@@ -103,6 +104,6 @@ def test_v1_migration_is_idempotent(tmp_path: Path) -> None:
         ensure_database_ready(engine)
         ensure_database_ready(engine)
         with Session(engine) as session:
-            assert meta_repository.get_value(session, "schema_version") == "2"
+            assert meta_repository.get_value(session, "schema_version") == "3"
     finally:
         engine.dispose()

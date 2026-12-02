@@ -225,15 +225,24 @@ class DocService:
         query: str,
         kind: DocKind | None = None,
         limit: int = 5,
+        include_history: bool = False,
     ) -> list[RankedSearchHit]:
-        """Search active document sections using Porter FTS5 BM25 and ID/path boost."""
-        matches = fts_repository.search_sections(session, raw_query=query, kind=kind, limit=limit)
+        """Search document sections using Porter FTS5 BM25 + path boost with live authority hydration."""
+        matches = fts_repository.search_sections(
+            session,
+            raw_query=query,
+            kind=kind,
+            limit=limit,
+            include_history=include_history,
+        )
         return [
             RankedSearchHit(
                 hit=SearchHit(
                     entity_kind=match.entity_kind,
                     id=match.entity_id,
                     kind=match.kind,
+                    doc_kind=match.doc_kind,
+                    status=match.status,
                     heading=match.heading,
                     gist=match.gist,
                     section_id=match.section_id,

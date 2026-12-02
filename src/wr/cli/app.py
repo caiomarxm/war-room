@@ -1,59 +1,48 @@
-"""CLI composition root (`wr` entrypoint) with stage-grouped help and structured error handling."""
+"""CLI composition root (`wr` entrypoint) with concise 13-verb help and structured error handling."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 
-from wr.cli.commands.artifacts import register_artifact_commands
 from wr.cli.commands.decisions import register_decision_commands
 from wr.cli.commands.docs import register_doc_commands
 from wr.cli.commands.fog import register_fog_commands
 from wr.cli.commands.out_cmds import register_out_commands
 from wr.cli.commands.rooms import register_room_commands
+from wr.cli.commands.rules import register_rule_commands
 from wr.cli.commands.tickets import register_ticket_commands
 from wr.cli.context import ActionableArgumentParser, build_shared_flags_parser, use_json_output
 from wr.commons.errors import WarRoomError
 
-_STAGE_GROUPED_OVERVIEW = """War Room CLI — SQLite FTS5 state store for AI agent workflows.
+_STAGE_GROUPED_OVERVIEW = """War Room CLI (v2) — SQLite FTS5 state store for AI agent workflows.
 
-Room & lifecycle:
-  init        Create .war-rooms/<slug>/, prototypes/, artifacts/, and warroom.db
-  list        List all war rooms under WR_HOME (one line per room)
-  room        Room notes, destination history (`room show|notes|destination`)
-  resume      Cold-start orientation snapshot (frontier, tickets, decisions, fog, next ready)
-  phase       Update active phase/goal (`phase set`) or view transitions (`phase history`)
-  cleanse     Reachability check, safe DB archival (`--apply`), prototype disk prune
-  backup      Checkpoint WAL and write a verified backup copy of warroom.db
+Orientation & work:
+  resume      Cold-start brief (phase, tickets, decisions, rules, fog, deferred)
+  ready       Unblocked open tickets for the current wave
+  grill       HITL grilling context pack [ticket_id]
+  ticket      add | claim | close | defer | list | reopen | unclaim
 
-Tickets & handoff:
-  ticket      Create (`add`), claim (`claim`), list (`list`), reopen/unclaim, or close (`close`)
-  ready       Priority-ordered unblocked open tickets (shows AFK/HITL mode per row)
-
-Fog & scope:
-  fog         Add/list/show/resolve in-scope questions not yet tickets
-  out         Record and list out-of-scope work
-
-Decisions & grilling:
-  decide      Record an active decision with monotonic ID (D1, D2, ...)
-  supersede   Mark an old decision superseded by another D# or inline replacement
-  grill       Build a compact HITL grilling context pack around a ticket
+Knowledge & scope:
+  decision    add | list | topics [add|merge] | supersede
+  fog         add | list | show | defer | resolve
+  out         add | list
+  rule        add | list | drop
 
 Docs & retrieval:
-  doc         Add (`add`), replace (`update`), list (`list`), or archive (`archive`) docs
-  search      Porter FTS5 BM25 + ID/path boost search across sections and decisions
-  read        Read a doc (auto-outlines long docs; --outline, --section, --full), ticket, or D#
-  links       Show outbound and inbound cross-entity graph links (capped at 30)
+  doc         add | update | list | archive
+  search      Unified live-hydrated FTS5 search across all entities
+  read        Read docs, decisions (with conflicts/truth), tickets, or ranges
 
-Artifacts & export:
-  artifact    Register (`add`), protect (`freeze`), or safely archive (`archive`) disk paths
-  export      Dump room JSON summary or render active design docs (`--design --out`)
+Phases & room admin:
+  phase       list | plan | set | thaw | history
+  room        init | list | show | destination | rename | cleanse | backup | export | artifact
 
-Run `wr <command> --help` for flags and copy-paste examples."""
+Run `wr <command> --help` for flags. Global flags (`-r`, `--json`, `--text`, `--full`) work anywhere."""
 
 
 def build_root_parser() -> ActionableArgumentParser:
-    """Construct the root `argparse` parser wiring all workflow-stage command routers."""
+    """Construct the root `argparse` parser wiring the 13 v2 top-level verbs."""
     shared = build_shared_flags_parser(suppress_defaults=False)
     parser = ActionableArgumentParser(
         prog="wr",
@@ -70,12 +59,12 @@ def build_root_parser() -> ActionableArgumentParser:
         help=argparse.SUPPRESS,
     )
     register_room_commands(subparsers)
-    register_fog_commands(subparsers)
-    register_out_commands(subparsers)
     register_ticket_commands(subparsers)
     register_decision_commands(subparsers)
+    register_fog_commands(subparsers)
+    register_out_commands(subparsers)
+    register_rule_commands(subparsers)
     register_doc_commands(subparsers)
-    register_artifact_commands(subparsers)
     return parser
 
 

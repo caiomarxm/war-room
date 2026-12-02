@@ -30,6 +30,9 @@ class WarRoomError(Exception):
         return ErrorPayload(error=self.message, code=self.code, hint=self.hint)
 
 
+WrError = WarRoomError
+
+
 class ValidationError(WarRoomError):
     """Raised when caller input violates domain or argument constraints."""
 

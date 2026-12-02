@@ -1,17 +1,19 @@
-"""Repository encapsulating all SQLModel queries and atomic updates for tickets."""
+"""Repository encapsulating SQLModel queries, atomic claims, deferral wake, and FTS5 search for tickets."""
 
 from __future__ import annotations
 
 from sqlalchemy import func, text
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, asc, select
 
-from wr.commons.types import TicketEdgeType, TicketStatus
+from wr.commons.markdown import build_fts_match_expression
+from wr.commons.types import TicketEdgeType, TicketStatus, UntilKind
 from wr.database.repository import BaseRepository
 from wr.modules.tickets.database.tables import TicketEdgeRow, TicketRow
 
 
 class TicketRepository(BaseRepository[TicketRow]):
-    """Stateless repository handling ticket CRUD, edges, ready queries, and atomic claims."""
+    """Stateless repository handling ticket CRUD, edges, ready queries, deferral wake, and FTS5 search."""
 
     model_class = TicketRow
 
@@ -45,6 +47,25 @@ class TicketRepository(BaseRepository[TicketRow]):
         """Return the set of all ticket `public_id` values currently stored in the room."""
         statement = select(TicketRow.public_id)
         return set(session.exec(statement).all())
+
+    def list_deferred_by_target(
+        self: TicketRepository,
+        session: Session,
+        *,
+        until_kind: UntilKind,
+        until_target: str,
+    ) -> list[TicketRow]:
+        """Return deferred tickets gated on `(until_kind, until_target)`."""
+        statement = (
+            select(TicketRow)
+            .where(
+                TicketRow.status == TicketStatus.DEFERRED.value,
+                TicketRow.until_kind == until_kind.value,
+                TicketRow.until_target == until_target,
+            )
+            .order_by(asc(TicketRow.id))
+        )
+        return list(session.exec(statement).all())
 
     def add_edge(
         self: TicketRepository,
@@ -80,13 +101,15 @@ class TicketRepository(BaseRepository[TicketRow]):
         return list(session.exec(statement).all())
 
     def find_open_unblocked_tickets(self: TicketRepository, session: Session) -> list[TicketRow]:
-        """Return all `open` tickets that have no `open` or `in_progress` blocker ticket."""
+        """Return all `open` tickets that have no `open`, `in_progress`, or `deferred` blocker."""
         blocked_subquery = (
             select(TicketEdgeRow.to_ticket_id)
             .join(TicketRow, TicketRow.id == TicketEdgeRow.from_ticket_id)
             .where(
                 TicketEdgeRow.edge_type == TicketEdgeType.BLOCKS.value,
-                TicketRow.status.in_([TicketStatus.OPEN.value, TicketStatus.IN_PROGRESS.value]),
+                TicketRow.status.in_(
+                    [TicketStatus.OPEN.value, TicketStatus.IN_PROGRESS.value, TicketStatus.DEFERRED.value]
+                ),
             )
         )
         statement = (
@@ -107,11 +130,7 @@ class TicketRepository(BaseRepository[TicketRow]):
         assignee: str,
         claimed_at: str,
     ) -> TicketRow | None:
-        """Atomically claim an open, unclaimed ticket using a single conditional SQL UPDATE.
-
-        Returns the updated `TicketRow` if the compare-and-set succeeded, or None if another
-        caller already claimed or closed the ticket (or if the ticket does not exist).
-        """
+        """Atomically claim an open, unclaimed ticket using a single conditional SQL UPDATE."""
         result = session.execute(
             text("""
                 UPDATE tickets
@@ -135,6 +154,67 @@ class TicketRepository(BaseRepository[TicketRow]):
         session.flush()
         session.expire_all()
         return self.get_by_public_id(session, public_id)
+
+    def search_tickets(
+        self: TicketRepository,
+        session: Session,
+        *,
+        raw_query: str,
+        limit: int = 5,
+        include_history: bool = False,
+    ) -> list[tuple[TicketRow, float]]:
+        """Nominate ticket IDs via exact `public_id` boost + `tickets_fts` BM25 and hydrate live rows."""
+        cleaned = raw_query.strip()
+        if not cleaned:
+            return []
+
+        ranks: dict[str, float] = {}
+        for token in cleaned.split():
+            tok = token.strip()
+            if not tok:
+                continue
+            exact = self.get_by_public_id(session, tok)
+            if exact is not None:
+                ranks[exact.public_id] = -5000.0
+
+        match_expr = build_fts_match_expression(cleaned)
+        if match_expr:
+            try:
+                rows = (
+                    session.execute(
+                        text("""
+                        SELECT public_id, bm25(tickets_fts) AS rank
+                        FROM tickets_fts
+                        WHERE tickets_fts MATCH :match_expr
+                        ORDER BY rank
+                        LIMIT :limit
+                        """),
+                        {"match_expr": match_expr, "limit": limit * 5},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for row in rows:
+                    pub = str(row["public_id"])
+                    rank = float(row["rank"])
+                    if pub not in ranks or rank < ranks[pub]:
+                        ranks[pub] = rank
+            except OperationalError:
+                pass
+
+        if not ranks:
+            return []
+
+        live_rows = list(session.exec(select(TicketRow).where(TicketRow.public_id.in_(list(ranks.keys())))).all())
+        allowed_live = {TicketStatus.OPEN.value, TicketStatus.IN_PROGRESS.value, TicketStatus.DEFERRED.value}
+        hydrated: list[tuple[TicketRow, float]] = []
+        for row in live_rows:
+            if not include_history and row.status not in allowed_live:
+                continue
+            hydrated.append((row, ranks[row.public_id]))
+
+        hydrated.sort(key=lambda item: (item[1], item[0].public_id))
+        return hydrated[:limit]
 
 
 ticket_repository = TicketRepository()

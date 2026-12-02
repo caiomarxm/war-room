@@ -1,10 +1,12 @@
-"""Pydantic domain models for tickets, ticket stubs, edges, and command responses."""
+"""Pydantic domain models for tickets, ticket stubs, edges, deferrals, and command responses."""
 
 from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from wr.commons.types import EntityKind, ExecutionMode, TicketEdgeType, TicketStatus, TicketType
+from wr.commons.types import EntityKind, ExecutionMode, TicketEdgeType, TicketStatus, TicketType, UntilKind
+from wr.modules.docs.public import LinksResult
+from wr.modules.rules.public import Rule
 
 
 class Ticket(BaseModel):
@@ -14,7 +16,9 @@ class Ticket(BaseModel):
     public_id: str = Field(description="Stable human-friendly identifier (e.g. 'probe', 'impl-01').")
     title: str = Field(description="Short action-oriented ticket title.")
     ticket_type: TicketType = Field(description="Work category determining ready priority.")
-    status: TicketStatus = Field(description="Lifecycle state ('open', 'in_progress', 'closed', 'archived').")
+    status: TicketStatus = Field(
+        description="Lifecycle state ('open', 'in_progress', 'deferred', 'closed', 'archived')."
+    )
     question: str = Field(default="", description="Core question or objective to answer.")
     answer: str = Field(default="", description="Recorded conclusion when closed.")
     assignee: str | None = Field(default=None, description="Agent or operator who claimed this ticket.")
@@ -24,6 +28,9 @@ class Ticket(BaseModel):
     token_budget_hint: int | None = Field(default=None, description="Optional orchestrator token hint.")
     execution_mode: ExecutionMode | None = Field(default=None, description="AFK/HITL execution mode.")
     source_fog_id: str | None = Field(default=None, description="Originating fog id when set.")
+    until_kind: UntilKind | None = Field(default=None, description="Deferral gate kind ('phase' or 'ticket').")
+    until_target: str | None = Field(default=None, description="Phase slug or ticket public_id gate target.")
+    deferred_at: str | None = Field(default=None, description="UTC timestamp when deferred.")
 
 
 class TicketStub(BaseModel):
@@ -35,6 +42,8 @@ class TicketStub(BaseModel):
     status: TicketStatus = Field(description="Current ticket status.")
     assignee: str | None = Field(default=None, description="Current assignee if claimed.")
     execution_mode: ExecutionMode | None = Field(default=None, description="AFK/HITL execution mode.")
+    until_kind: UntilKind | None = Field(default=None, description="Deferral gate kind when deferred.")
+    until_target: str | None = Field(default=None, description="Deferral gate target when deferred.")
 
 
 class TicketEdge(BaseModel):
@@ -58,6 +67,8 @@ class TicketCreateInput(BaseModel):
     token_budget_hint: int | None = Field(default=None, description="Optional orchestrator token hint.")
     execution_mode: ExecutionMode | None = Field(default=None, description="Required for task tickets.")
     source_fog_id: str | None = Field(default=None, description="Optional fog id (`--from-fog`).")
+    until: str | None = Field(default=None, description="Optional deferral gate (ticket public_id or phase slug).")
+    new_phase: bool = Field(default=False, description="Allow auto-registering an unknown phase slug for `--until`.")
 
 
 class TicketCreateResult(BaseModel):
@@ -66,8 +77,21 @@ class TicketCreateResult(BaseModel):
     public_id: str = Field(description="Assigned human-friendly ticket identifier.")
     title: str = Field(description="Ticket title.")
     ticket_type: TicketType = Field(description="Ticket category.")
-    status: TicketStatus = Field(description="Initial ticket status ('open').")
+    status: TicketStatus = Field(description="Initial ticket status ('open' or 'deferred').")
     edges_added: int = Field(default=0, description="Number of dependency edges created.")
+    until_kind: UntilKind | None = Field(default=None, description="Deferral gate kind when deferred.")
+    until_target: str | None = Field(default=None, description="Deferral gate target when deferred.")
+
+
+class TicketDeferResult(BaseModel):
+    """Confirmation returned after deferring an existing ticket."""
+
+    public_id: str = Field(description="Deferred ticket public_id.")
+    title: str = Field(description="Ticket title.")
+    status: TicketStatus = Field(default=TicketStatus.DEFERRED, description="Updated status ('deferred').")
+    until_kind: UntilKind = Field(description="Gate kind ('phase' or 'ticket').")
+    until_target: str = Field(description="Phase slug or ticket public_id gate target.")
+    deferred_at: str = Field(description="UTC deferral timestamp.")
 
 
 class TicketClaimResult(BaseModel):
@@ -80,6 +104,7 @@ class TicketClaimResult(BaseModel):
     assignee: str = Field(description="Assignee recorded on the ticket.")
     claimed_at: str = Field(description="UTC claim timestamp.")
     question: str = Field(default="", description="Ticket question to guide execution.")
+    rules: list[Rule] = Field(default_factory=list, description="Auto-injected active rules for this ticket type.")
 
 
 class TicketCloseDecisionResult(BaseModel):
@@ -100,6 +125,8 @@ class TicketCloseResult(BaseModel):
     idempotent: bool = Field(default=False, description="True if already closed with identical answer.")
     decision: TicketCloseDecisionResult | None = Field(default=None, description="Decision created via --decide.")
     out_entry_id: str | None = Field(default=None, description="Out-of-scope entry id when closed with --out.")
+    woken_tickets: list[str] = Field(default_factory=list, description="Deferred ticket IDs auto-woken by closing.")
+    woken_fog: list[str] = Field(default_factory=list, description="Deferred fog IDs auto-woken by closing.")
 
 
 class TicketReadResult(BaseModel):
@@ -107,6 +134,9 @@ class TicketReadResult(BaseModel):
 
     entity_kind: EntityKind = Field(default=EntityKind.TICKET, description="Entity kind ('ticket').")
     ticket: Ticket = Field(description="Full ticket details.")
+    rules: list[Rule] = Field(default_factory=list, description="Auto-injected active rules for this ticket type.")
+    links: LinksResult | None = Field(default=None, description="Optional graph links when `--links` is requested.")
+    include_history: bool = Field(default=False, description="True when `--history` timestamps were requested.")
 
 
 class ReadyTicketsResult(BaseModel):
@@ -124,6 +154,8 @@ class TicketListItem(BaseModel):
     status: TicketStatus = Field(description="Current ticket status.")
     assignee: str | None = Field(default=None, description="Current assignee if claimed.")
     blocked_by: list[str] = Field(default_factory=list, description="Public IDs of tickets blocking this ticket.")
+    until_kind: UntilKind | None = Field(default=None, description="Deferral gate kind when deferred.")
+    until_target: str | None = Field(default=None, description="Deferral gate target when deferred.")
     title: str = Field(description="Ticket title.")
 
 

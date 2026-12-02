@@ -41,6 +41,7 @@ class FogStatus(StrEnum):
     """Lifecycle of a fog item (in-scope question not yet sharp enough to ticket)."""
 
     OPEN = "open"
+    DEFERRED = "deferred"
     RESOLVED = "resolved"
 
 
@@ -66,8 +67,32 @@ class TicketStatus(StrEnum):
 
     OPEN = "open"
     IN_PROGRESS = "in_progress"
+    DEFERRED = "deferred"
     CLOSED = "closed"
     ARCHIVED = "archived"
+
+
+class UntilKind(StrEnum):
+    """Gate category for a deferred ticket or fog item."""
+
+    PHASE = "phase"
+    TICKET = "ticket"
+
+
+class RuleScope(StrEnum):
+    """Execution scope controlling when a room rule is auto-injected."""
+
+    ALL = "all"
+    IMPL = "impl"
+    RESEARCH = "research"
+    GRILLING = "grilling"
+
+
+class RuleStatus(StrEnum):
+    """Lifecycle state of a room rule."""
+
+    ACTIVE = "active"
+    DROPPED = "dropped"
 
 
 class TicketEdgeType(StrEnum):
@@ -108,6 +133,8 @@ class EntityKind(StrEnum):
     DECISION = "decision"
     ARTIFACT = "artifact"
     SECTION = "section"
+    FOG = "fog"
+    OUT = "out"
 
 
 class LinkType(StrEnum):
@@ -118,6 +145,7 @@ class LinkType(StrEnum):
     EVIDENCE = "evidence"
     SUPERSEDES = "supersedes"
     ARTIFACT = "artifact"
+    CONTRADICTS = "contradicts"
 
 
 class ArtifactKind(StrEnum):
@@ -140,15 +168,22 @@ class SearchEntityKind(StrEnum):
 
     SECTION = "section"
     DECISION = "decision"
+    TICKET = "ticket"
+    FOG = "fog"
+    OUT = "out"
 
 
 class SearchResultKind(StrEnum):
-    """Fine-grained category label for a search hit or `--kind` filter."""
+    """Category label for a search hit or `--kind` filter."""
 
+    DOC = "doc"
     RESEARCH = "research"
     NOTE = "note"
     DESIGN = "design"
     DECISION = "decision"
+    TICKET = "ticket"
+    FOG = "fog"
+    OUT = "out"
 
 
 class CleanseMode(StrEnum):

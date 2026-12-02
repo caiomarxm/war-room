@@ -1,31 +1,38 @@
-"""Stateless domain service for rooms, phases, resume, search, read, links, backup, and export."""
+"""Stateless domain service for rooms, strict phases, deferral resolution, resume, search, read, backup, and export."""
 
 from __future__ import annotations
 
+import difflib
 import re
+import shutil
 from pathlib import Path
 
 from sqlmodel import Session
 
-from wr.commons.errors import NotFoundError, ValidationError
+from wr.commons.errors import ConflictError, NotFoundError, ValidationError
+from wr.commons.markdown import normalize_slug
 from wr.commons.types import (
     DocKind,
     EntityKind,
     ExecutionMode,
     LinkType,
+    RuleScope,
     SearchResultKind,
     TicketEdgeType,
     TicketStatus,
+    UntilKind,
     utc_now_iso,
 )
-from wr.database.engine import checkpoint_and_copy_database, create_war_room_engine, ensure_database_ready
+from wr.database.engine import (
+    checkpoint_and_copy_database,
+    checkpoint_wal_file,
+    create_war_room_engine,
+    ensure_database_ready,
+)
 from wr.database.session import open_session
 from wr.modules.artifacts.public import artifact_service
-from wr.modules.decisions.public import DecisionReadResult, decision_service
+from wr.modules.decisions.public import decision_service
 from wr.modules.docs.public import (
-    DocFullResult,
-    DocOutlineResult,
-    DocSectionResult,
     DocWriteResult,
     LinkEntry,
     LinksResult,
@@ -37,25 +44,35 @@ from wr.modules.fog.public import fog_service
 from wr.modules.out.public import out_service
 from wr.modules.rooms.core.models import (
     BackupResult,
+    BatchReadResult,
     DesignExportResult,
+    DestinationEntry,
     InitRoomResult,
     PhaseHistoryResult,
+    PhaseListResult,
+    PhasePlanResult,
     PhaseSetResult,
+    PhaseThawResult,
     PhaseTransition,
+    ReadEntityResult,
     ResumePayload,
     Room,
     RoomExportPayload,
     RoomListResult,
+    RoomPhaseInfo,
+    RoomRenameResult,
     RoomShowResult,
     RoomSummary,
     RoomTarget,
 )
 from wr.modules.rooms.database.room_repository import room_repository
-from wr.modules.rooms.database.tables import PhaseHistoryRow, RoomRow
-from wr.modules.tickets.public import TicketReadResult, ticket_service
+from wr.modules.rooms.database.tables import PhaseHistoryRow, RoomPhaseRow, RoomRow
+from wr.modules.rules.public import rule_service
+from wr.modules.tickets.public import ticket_service
 from wr.settings import WarRoomSettings
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_DECISION_RANGE_RE = re.compile(r"^D(\d+)\.\.D(\d+)$", flags=re.IGNORECASE)
 _MAX_RESUME_FRONTIER_BULLETS = 8
 _MAX_RESUME_OPEN_FOG = 8
 _MAX_RESUME_DECISIONS = 15
@@ -65,7 +82,7 @@ LinkKey = tuple[EntityKind, str, EntityKind, str, LinkType]
 
 
 class RoomService:
-    """Stateless orchestrator for room lifecycle, targeting, resume packs, search/read/links, backup, and export."""
+    """Stateless orchestrator for room lifecycle, strict phases, resume, unified search/read, backup, and export."""
 
     def ensure_room_in_session(
         self: RoomService,
@@ -74,31 +91,45 @@ class RoomService:
         slug: str,
         destination: str = "",
         goal: str = "",
-        notes: str = "",
+        phase: str = "explore",
     ) -> Room:
-        """Return the existing primary room row in `session`, or insert a fresh one for `slug`."""
+        """Return the existing primary room row in `session`, or insert a fresh one and seed its initial phase."""
         existing_row = room_repository.get_by_slug(session, slug) or room_repository.get_primary_room(session)
         if existing_row is not None:
-            if notes.strip() and not existing_row.notes:
-                existing_row.notes = notes.strip()
-                room_repository.save_row(session, existing_row)
+            norm_existing = normalize_slug(existing_row.phase) or "explore"
+            if room_repository.get_phase(session, norm_existing) is None:
+                room_repository.save_phase(
+                    session,
+                    RoomPhaseRow(
+                        slug=norm_existing,
+                        ord=room_repository.next_phase_ord(session),
+                        description="",
+                        created_at=utc_now_iso(),
+                    ),
+                )
             return self._to_room_model(existing_row)
 
         now = utc_now_iso()
         clean_destination = destination.strip()
+        initial_phase = normalize_slug(phase) or "explore"
         created_row = room_repository.save_row(
             session,
             RoomRow(
                 slug=slug,
                 destination=clean_destination,
                 frontier="",
-                phase="explore",
+                phase=initial_phase,
                 goal=goal.strip(),
-                notes=notes.strip(),
+                notes="",
                 created_at=now,
                 updated_at=now,
             ),
         )
+        if room_repository.get_phase(session, initial_phase) is None:
+            room_repository.save_phase(
+                session,
+                RoomPhaseRow(slug=initial_phase, ord=0, description="", created_at=now),
+            )
         if clean_destination:
             room_repository.append_destination(session, destination=clean_destination, set_at=now)
         return self._to_room_model(created_row)
@@ -109,14 +140,14 @@ class RoomService:
         *,
         slug: str,
         destination: str = "",
-        notes: str = "",
+        phase: str = "explore",
     ) -> InitRoomResult:
         """Create `.war-rooms/<slug>/`, `prototypes/`, `artifacts/`, and `warroom.db` idempotently."""
         clean_slug = slug.strip()
         if not _SLUG_RE.match(clean_slug):
             raise ValidationError(
                 f"Invalid room slug '{slug}'.",
-                hint="Use letters, digits, dashes, underscores, or dots (e.g. `wr init my-project`).",
+                hint="Use letters, digits, dashes, underscores, or dots (e.g. `wr room init my-project`).",
             )
 
         room_dir = settings.room_dir(clean_slug)
@@ -137,7 +168,7 @@ class RoomService:
                     session,
                     slug=clean_slug,
                     destination=destination,
-                    notes=notes,
+                    phase=phase,
                 )
                 warning = (
                     f"War room '{clean_slug}' already exists at {db_path}; preserved existing data."
@@ -154,6 +185,58 @@ class RoomService:
             artifacts_dir=str(artifacts_dir),
             already_existed=already_existed,
             warning=warning,
+        )
+
+    def rename_room(
+        self: RoomService,
+        settings: WarRoomSettings,
+        *,
+        old_slug: str,
+        new_slug: str,
+    ) -> RoomRenameResult:
+        """Checkpoint WAL, move `.war-rooms/<old_slug>` to `<new_slug>`, and update `room.slug` in SQLite."""
+        clean_new = new_slug.strip()
+        if not _SLUG_RE.match(clean_new):
+            raise ValidationError(
+                f"Invalid room slug '{new_slug}'.",
+                hint="Use letters, digits, dashes, underscores, or dots.",
+            )
+        target = self.resolve_room_target(settings, explicit_room=old_slug)
+        if clean_new == target.slug:
+            raise ValidationError(
+                f"Room is already named '{clean_new}'.",
+                hint="Pass a different target slug.",
+            )
+
+        dest_dir = settings.room_dir(clean_new)
+        if dest_dir.exists():
+            raise ConflictError(
+                f"Target room directory already exists: {dest_dir}",
+                hint="Choose a unique new slug.",
+            )
+
+        checkpoint_wal_file(target.db_path)
+        shutil.move(str(target.room_dir), str(dest_dir))
+
+        new_db_path = settings.room_db_path(clean_new)
+        engine = create_war_room_engine(new_db_path)
+        try:
+            ensure_database_ready(engine)
+            with open_session(engine) as session:
+                room_repository.rename_room_slug(
+                    session,
+                    old_slug=target.slug,
+                    new_slug=clean_new,
+                    updated_at=utc_now_iso(),
+                )
+        finally:
+            engine.dispose()
+
+        return RoomRenameResult(
+            old_slug=target.slug,
+            new_slug=clean_new,
+            room_dir=str(dest_dir),
+            db_path=str(new_db_path),
         )
 
     def list_rooms(self: RoomService, settings: WarRoomSettings) -> RoomListResult:
@@ -202,7 +285,7 @@ class RoomService:
             if len(available_slugs) == 0:
                 raise NotFoundError(
                     f"No war rooms found under {settings.war_rooms_dir}.",
-                    hint="Run `wr init <slug>` to create your first war room.",
+                    hint="Run `wr room init <slug> --destination ...` to create your first war room.",
                 )
             slug_list = ", ".join(available_slugs)
             raise ValidationError(
@@ -214,9 +297,9 @@ class RoomService:
         if not db_path.is_file():
             if available_slugs:
                 slug_list = ", ".join(available_slugs)
-                hint = f"Available rooms: {slug_list}. Or create it with `wr init {chosen_slug}`."
+                hint = f"Available rooms: {slug_list}. Or create it with `wr room init {chosen_slug}`."
             else:
-                hint = f"Create it with `wr init {chosen_slug}`."
+                hint = f"Create it with `wr room init {chosen_slug}`."
             raise NotFoundError(f"War room '{chosen_slug}' not found at {db_path}.", hint=hint)
 
         room_dir = settings.room_dir(chosen_slug)
@@ -239,6 +322,148 @@ class RoomService:
                 slugs.append(entry.name)
         return slugs
 
+    def list_phases(self: RoomService, session: Session) -> PhaseListResult:
+        """List registered phases with current phase marker and deferred ticket/fog counts."""
+        room_row = self._require_room_row(session)
+        phase_rows = room_repository.list_phases(session)
+        deferred_tickets = ticket_service.list_deferred_tickets(session)
+        deferred_fog = fog_service.list_deferred_fog(session)
+
+        ticket_counts: dict[str, int] = {}
+        for item in deferred_tickets:
+            if item.until_kind == UntilKind.PHASE and item.until_target:
+                ticket_counts[item.until_target] = ticket_counts.get(item.until_target, 0) + 1
+        fog_counts: dict[str, int] = {}
+        for item in deferred_fog:
+            if item.until_kind == UntilKind.PHASE and item.until_target:
+                fog_counts[item.until_target] = fog_counts.get(item.until_target, 0) + 1
+
+        phases = [
+            RoomPhaseInfo(
+                slug=row.slug,
+                ord=row.ord,
+                description=row.description,
+                is_current=(row.slug == room_row.phase),
+                deferred_tickets=ticket_counts.get(row.slug, 0),
+                deferred_fog=fog_counts.get(row.slug, 0),
+                created_at=row.created_at,
+            )
+            for row in phase_rows
+        ]
+        return PhaseListResult(slug=room_row.slug, current_phase=room_row.phase, phases=phases)
+
+    def plan_phase(
+        self: RoomService,
+        session: Session,
+        *,
+        slug: str,
+        description: str = "",
+    ) -> PhasePlanResult:
+        """Register a future phase in `room_phases` without switching the active phase."""
+        room_row = self._require_room_row(session)
+        norm = normalize_slug(slug)
+        if not norm:
+            raise ValidationError(
+                f"Invalid phase slug '{slug}'.",
+                hint="Use alphanumeric words separated by dashes (e.g. `design`, `phase-2`).",
+            )
+        existing = room_repository.get_phase(session, norm)
+        if existing is not None:
+            if description.strip() and existing.description != description.strip():
+                existing.description = description.strip()
+                room_repository.save_phase(session, existing)
+            return PhasePlanResult(
+                slug=room_row.slug,
+                phase=RoomPhaseInfo(
+                    slug=existing.slug,
+                    ord=existing.ord,
+                    description=existing.description,
+                    is_current=(existing.slug == room_row.phase),
+                    created_at=existing.created_at,
+                ),
+                already_existed=True,
+            )
+
+        created = room_repository.save_phase(
+            session,
+            RoomPhaseRow(
+                slug=norm,
+                ord=room_repository.next_phase_ord(session),
+                description=description.strip(),
+                created_at=utc_now_iso(),
+            ),
+        )
+        return PhasePlanResult(
+            slug=room_row.slug,
+            phase=RoomPhaseInfo(
+                slug=created.slug,
+                ord=created.ord,
+                description=created.description,
+                is_current=(created.slug == room_row.phase),
+                created_at=created.created_at,
+            ),
+            already_existed=False,
+        )
+
+    def resolve_until_target(
+        self: RoomService,
+        session: Session,
+        raw_target: str,
+        *,
+        new_phase: bool = False,
+        self_ticket_id: str | None = None,
+    ) -> tuple[UntilKind, str]:
+        """Resolve `--until <target>` against open/in_progress tickets or registered phases."""
+        cleaned = raw_target.strip()
+        if not cleaned:
+            raise ValidationError(
+                "`--until` target cannot be empty.",
+                hint="Pass an open ticket ID or registered phase slug (e.g. `--until build`).",
+            )
+
+        existing_ticket = ticket_service.get_ticket_by_public_id(session, cleaned)
+        if existing_ticket is not None and existing_ticket.status in (TicketStatus.OPEN, TicketStatus.IN_PROGRESS):
+            if self_ticket_id and existing_ticket.public_id == self_ticket_id:
+                raise ValidationError(
+                    f"Ticket '{self_ticket_id}' cannot be deferred until itself.",
+                    hint="Pass another ticket ID or a phase slug.",
+                )
+            return UntilKind.TICKET, existing_ticket.public_id
+
+        norm_phase = normalize_slug(cleaned)
+        if not norm_phase:
+            raise ValidationError(
+                f"Invalid `--until` target '{raw_target}'.",
+                hint="Pass an open ticket ID or a valid phase slug.",
+            )
+
+        if room_repository.get_phase(session, norm_phase) is not None:
+            return UntilKind.PHASE, norm_phase
+
+        if new_phase:
+            room_repository.save_phase(
+                session,
+                RoomPhaseRow(
+                    slug=norm_phase,
+                    ord=room_repository.next_phase_ord(session),
+                    description="",
+                    created_at=utc_now_iso(),
+                ),
+            )
+            return UntilKind.PHASE, norm_phase
+
+        registered = [row.slug for row in room_repository.list_phases(session)]
+        closest = difflib.get_close_matches(norm_phase, registered, n=3, cutoff=0.4)
+        suggestion = f" Did you mean '{closest[0]}'?" if closest else ""
+        phases_str = ", ".join(registered) if registered else "(none)"
+        closed_note = (
+            f" (Ticket '{cleaned}' is already {existing_ticket.status.value}.)" if existing_ticket is not None else ""
+        )
+        raise ValidationError(
+            f"Unknown deferral target '{cleaned}'.{closed_note}{suggestion} Registered phases: {phases_str}.",
+            hint=f"Pass `--new-phase` to register '{norm_phase}', or run `wr phase plan {norm_phase}`.",
+        )
+
     def set_phase(
         self: RoomService,
         session: Session,
@@ -247,18 +472,40 @@ class RoomService:
         goal: str | None = None,
         note: str = "",
         frontier: str | None = None,
+        new_phase: bool = False,
     ) -> PhaseSetResult:
-        """Update the room's active phase/goal and append an audit row to `phase_history`."""
-        clean_phase = phase.strip()
-        if not clean_phase:
+        """Switch to a registered phase (or register with `new_phase`), log history, and auto-wake gated items."""
+        norm_phase = normalize_slug(phase)
+        if not norm_phase:
             raise ValidationError(
                 "Phase name cannot be empty.",
-                hint='Pass `--phase explore|design|build|validate` (e.g. `wr phase set --phase build --goal "Ship"`).',
+                hint='Pass a registered phase slug (e.g. `wr phase set build --goal "Ship"`).',
             )
+
+        if room_repository.get_phase(session, norm_phase) is None:
+            if new_phase:
+                room_repository.save_phase(
+                    session,
+                    RoomPhaseRow(
+                        slug=norm_phase,
+                        ord=room_repository.next_phase_ord(session),
+                        description="",
+                        created_at=utc_now_iso(),
+                    ),
+                )
+            else:
+                registered = [row.slug for row in room_repository.list_phases(session)]
+                closest = difflib.get_close_matches(norm_phase, registered, n=3, cutoff=0.4)
+                suggestion = f" Did you mean '{closest[0]}'?" if closest else ""
+                phases_str = ", ".join(registered) if registered else "(none)"
+                raise ValidationError(
+                    f"Unknown phase '{norm_phase}'.{suggestion} Registered phases: {phases_str}.",
+                    hint=f"Pass `--new-phase` to register '{norm_phase}', or run `wr phase plan {norm_phase}`.",
+                )
 
         room_row = self._require_room_row(session)
         now = utc_now_iso()
-        room_row.phase = clean_phase
+        room_row.phase = norm_phase
         if goal is not None:
             room_row.goal = goal.strip()
         if frontier is not None:
@@ -269,18 +516,51 @@ class RoomService:
         transition = room_repository.append_phase_transition(
             session,
             PhaseHistoryRow(
-                phase=clean_phase,
+                phase=norm_phase,
                 goal=room_row.goal,
                 note=note.strip(),
                 set_at=now,
             ),
         )
+        woken_tickets = ticket_service.wake_by_target(session, until_kind=UntilKind.PHASE, until_target=norm_phase)
+        woken_fog = fog_service.wake_by_target(session, until_kind=UntilKind.PHASE, until_target=norm_phase)
         return PhaseSetResult(
             slug=room_row.slug,
             phase=room_row.phase,
             goal=room_row.goal,
             note=transition.note,
             transition_id=int(transition.id or 0),
+            woken_tickets=woken_tickets,
+            woken_fog=woken_fog,
+        )
+
+    def thaw_target(self: RoomService, session: Session, *, target: str) -> PhaseThawResult:
+        """Manually wake all deferred tickets and fog gated on a ticket ID or phase slug."""
+        room_row = self._require_room_row(session)
+        cleaned = target.strip()
+        if not cleaned:
+            raise ValidationError("Thaw target cannot be empty.", hint="Pass a phase slug or ticket ID.")
+
+        woken_tickets: list[str] = []
+        woken_fog: list[str] = []
+
+        woken_tickets.extend(ticket_service.wake_by_target(session, until_kind=UntilKind.TICKET, until_target=cleaned))
+        woken_fog.extend(fog_service.wake_by_target(session, until_kind=UntilKind.TICKET, until_target=cleaned))
+
+        norm_phase = normalize_slug(cleaned)
+        if norm_phase:
+            for tid in ticket_service.wake_by_target(session, until_kind=UntilKind.PHASE, until_target=norm_phase):
+                if tid not in woken_tickets:
+                    woken_tickets.append(tid)
+            for fid in fog_service.wake_by_target(session, until_kind=UntilKind.PHASE, until_target=norm_phase):
+                if fid not in woken_fog:
+                    woken_fog.append(fid)
+
+        return PhaseThawResult(
+            slug=room_row.slug,
+            target=cleaned,
+            woken_tickets=woken_tickets,
+            woken_fog=woken_fog,
         )
 
     def get_phase_history(
@@ -300,7 +580,7 @@ class RoomService:
         )
 
     def build_resume_pack(self: RoomService, session: Session, *, full: bool = False) -> ResumePayload:
-        """Build the cold-start `wr resume` orientation pack from room, tickets, decisions, and history."""
+        """Build the cold-start `wr resume` orientation pack with rules, total fog, and deferred rollup."""
         room_row = self._require_room_row(session)
         active_stubs = ticket_service.list_active_ticket_stubs(session)
         open_tickets = [stub for stub in active_stubs if stub.status == TicketStatus.OPEN]
@@ -308,6 +588,8 @@ class RoomService:
         decision_limit = None if full else _MAX_RESUME_DECISIONS
         history_limit = None if full else _MAX_RESUME_PHASE_HISTORY
         active_decisions = decision_service.list_active_decision_stubs(session, limit=decision_limit)
+        active_decision_total = decision_service.count_active_decisions(session)
+        all_rules = rule_service.list_active_rules_for_scope(session, RuleScope.ALL)
         history_rows = room_repository.list_recent_phase_history(session, limit=history_limit)
         ready_result = ticket_service.find_unblocked_ready_tickets(session)
         suggested_next = ready_result.tickets[0] if ready_result.tickets else None
@@ -316,41 +598,46 @@ class RoomService:
 
         frontier_bullets = self._extract_frontier_bullets(room_row.frontier)
 
-        fog_limit = None if full else _MAX_RESUME_OPEN_FOG
-        open_fog = fog_service.list_open_fog(session).items
-        if fog_limit is not None:
-            open_fog = open_fog[:fog_limit]
+        all_open_fog = fog_service.list_open_fog(session).items
+        total_open_fog = len(all_open_fog)
+        open_fog = all_open_fog if full else all_open_fog[:_MAX_RESUME_OPEN_FOG]
+
+        deferred_by_target: dict[str, int] = {}
+        for item in ticket_service.list_deferred_tickets(session):
+            key = item.until_target or "unassigned"
+            deferred_by_target[key] = deferred_by_target.get(key, 0) + 1
+        for item in fog_service.list_deferred_fog(session):
+            key = item.until_target or "unassigned"
+            deferred_by_target[key] = deferred_by_target.get(key, 0) + 1
+        deferred_total = sum(deferred_by_target.values())
+
         out_count = out_service.count_out(session)
 
         return ResumePayload(
             slug=room_row.slug,
             destination=room_row.destination,
-            notes=room_row.notes,
             phase=room_row.phase,
             goal=room_row.goal,
             frontier=frontier_bullets if full else frontier_bullets[:_MAX_RESUME_FRONTIER_BULLETS],
             open_tickets=open_tickets,
             in_progress_tickets=in_progress_tickets,
             active_decisions=active_decisions,
+            active_decision_total=active_decision_total,
+            rules=all_rules,
             phase_history=[self._to_phase_transition(row) for row in history_rows],
             suggested_next_ticket=suggested_next,
             ready_afk_count=ready_afk_count,
             ready_hitl_count=ready_hitl_count,
             open_fog=open_fog,
+            total_open_fog_count=total_open_fog,
+            deferred_total_count=deferred_total,
+            deferred_by_target=deferred_by_target,
             out_of_scope_count=out_count,
         )
 
     def get_room(self: RoomService, session: Session) -> Room:
         """Return the current room metadata model."""
         return self._to_room_model(self._require_room_row(session))
-
-    def set_room_notes(self: RoomService, session: Session, *, notes: str) -> Room:
-        """Replace the room notes field (not stored as a doc)."""
-        room_row = self._require_room_row(session)
-        room_row.notes = notes.strip()
-        room_row.updated_at = utc_now_iso()
-        saved = room_repository.save_row(session, room_row)
-        return self._to_room_model(saved)
 
     def backfill_destination_history(self: RoomService, session: Session) -> bool:
         """Seed `destination_history` from the current destination when the table is empty (idempotent)."""
@@ -385,17 +672,17 @@ class RoomService:
         return self._to_room_model(saved)
 
     def get_room_show(self: RoomService, session: Session) -> RoomShowResult:
-        """Return room metadata including destination history."""
-        from wr.modules.rooms.core.models import DestinationEntry
-
+        """Return room metadata including destination history and active rules."""
         room_row = self._require_room_row(session)
         history_rows = room_repository.list_destination_history(session)
+        active_rules = rule_service.list_rules(session).rules
         return RoomShowResult(
             room=self._to_room_model(room_row),
             destination_history=[
                 DestinationEntry(id=int(row.id or 0), destination=row.destination, set_at=row.set_at)
                 for row in history_rows
             ],
+            rules=active_rules,
         )
 
     def add_doc(
@@ -440,14 +727,15 @@ class RoomService:
         *,
         query: str,
         kind: str | None = None,
+        history: bool = False,
         limit: int = 5,
     ) -> SearchResult:
-        """Search active document sections and active decisions across modules via Porter FTS5 + boost."""
+        """Unified search across docs, decisions, tickets, fog, and out_of_scope with live hydration."""
         cleaned_query = query.strip()
         if not cleaned_query:
             raise ValidationError(
                 "Search query cannot be empty.",
-                hint='Pass a keyword or doc slug, e.g. `wr search "tokenizer"`.',
+                hint='Pass a keyword or identifier, e.g. `wr search "tokenizer"`.',
             )
         if limit < 1:
             raise ValidationError("Search limit must be at least 1.", hint="Pass `--limit 5`.")
@@ -457,11 +745,13 @@ class RoomService:
             session,
             query=cleaned_query,
             kind_filter=kind_filter,
+            include_history=history,
             limit=limit,
         )
         return SearchResult(
             query=cleaned_query,
             kind_filter=kind_filter,
+            include_history=history,
             hits=[item.hit for item in ranked_hits],
         )
 
@@ -472,9 +762,11 @@ class RoomService:
         target: str,
         outline: bool = False,
         section: str | None = None,
+        links: bool = False,
+        history: bool = False,
         full: bool = False,
-    ) -> DocFullResult | DocOutlineResult | DocSectionResult | DecisionReadResult | TicketReadResult:
-        """Read a document (smart auto-outline on long docs, --outline, --section, or --full), decision, or ticket."""
+    ) -> ReadEntityResult:
+        """Read a single doc, decision (with conflicts/supersession), ticket (with rules), or artifact links."""
         clean_target = target.strip()
         if not clean_target:
             raise ValidationError(
@@ -485,10 +777,14 @@ class RoomService:
         doc = doc_service.get_doc(session, clean_target)
         if doc is not None:
             if section is not None:
-                return doc_service.read_doc_section(session, doc.doc_id, section)
-            if outline:
-                return doc_service.read_doc_outline(session, doc.doc_id)
-            return doc_service.read_doc_smart(session, doc.doc_id, full=full)
+                res = doc_service.read_doc_section(session, doc.doc_id, section)
+            elif outline:
+                res = doc_service.read_doc_outline(session, doc.doc_id)
+            else:
+                res = doc_service.read_doc_smart(session, doc.doc_id, full=full)
+            if links:
+                res.links = self.get_entity_links(session, target=doc.doc_id)
+            return res
 
         if outline or section is not None:
             raise NotFoundError(
@@ -496,18 +792,94 @@ class RoomService:
                 hint="Run `wr search <query>` to locate the document ID.",
             )
 
-        decision = decision_service.get_decision_by_id(session, clean_target)
-        if decision is not None:
-            return DecisionReadResult(decision=decision)
+        dec_result = decision_service.get_decision_read_result(session, clean_target, include_history=history)
+        if dec_result is not None:
+            if links:
+                dec_result.links = self.get_entity_links(session, target=dec_result.decision.id)
+            return dec_result
 
-        ticket = ticket_service.get_ticket_by_public_id(session, clean_target)
-        if ticket is not None:
-            return TicketReadResult(ticket=ticket)
+        ticket_result = ticket_service.get_ticket_read_result(session, clean_target, include_history=history)
+        if ticket_result is not None:
+            if links:
+                ticket_result.links = self.get_entity_links(session, target=ticket_result.ticket.public_id)
+            return ticket_result
+
+        if links:
+            artifact = artifact_service.get_artifact(session, clean_target)
+            if artifact is not None:
+                return self.get_entity_links(session, target=artifact.artifact_id)
 
         raise NotFoundError(
             f"Entity '{clean_target}' not found (checked docs, decisions, and tickets).",
             hint="Run `wr search <query>` or `wr resume` to inspect available IDs.",
         )
+
+    def read_entities(
+        self: RoomService,
+        session: Session,
+        *,
+        targets: list[str],
+        outline: bool = False,
+        section: str | None = None,
+        links: bool = False,
+        history: bool = False,
+        full: bool = False,
+    ) -> ReadEntityResult | BatchReadResult:
+        """Read one or more targets, expanding inclusive `D#..D#` decision ranges and skipping missing range IDs."""
+        if not targets:
+            raise ValidationError(
+                "At least one target is required.",
+                hint="Example: `wr read D1 -r alpha` or `wr read D10..D20 -r alpha`.",
+            )
+
+        if len(targets) == 1 and not _DECISION_RANGE_RE.match(targets[0].strip()):
+            return self.read_entity(
+                session,
+                target=targets[0],
+                outline=outline,
+                section=section,
+                links=links,
+                history=history,
+                full=full,
+            )
+
+        items: list[ReadEntityResult] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for raw in targets:
+            cleaned = raw.strip()
+            range_match = _DECISION_RANGE_RE.match(cleaned)
+            if range_match:
+                start_num = int(range_match.group(1))
+                end_num = int(range_match.group(2))
+                if start_num > end_num:
+                    raise ValidationError(
+                        f"Invalid decision range '{cleaned}': start exceeds end.",
+                        hint=f"Try `D{end_num}..D{start_num}`.",
+                    )
+                for num in range(start_num, end_num + 1):
+                    dec_id = f"D{num}"
+                    if ("decision", dec_id) in seen_keys:
+                        continue
+                    dec_res = decision_service.get_decision_read_result(session, dec_id, include_history=history)
+                    if dec_res is None:
+                        continue
+                    if links:
+                        dec_res.links = self.get_entity_links(session, target=dec_id)
+                    seen_keys.add(("decision", dec_id))
+                    items.append(dec_res)
+            else:
+                res = self.read_entity(
+                    session,
+                    target=cleaned,
+                    outline=outline,
+                    section=section,
+                    links=links,
+                    history=history,
+                    full=full,
+                )
+                items.append(res)
+
+        return BatchReadResult(targets=targets, items=items)
 
     def get_entity_links(self: RoomService, session: Session, *, target: str) -> LinksResult:
         """Return outbound and inbound cross-entity links for a doc, decision, ticket, or artifact."""
@@ -587,7 +959,7 @@ class RoomService:
         if not design_docs:
             raise NotFoundError(
                 f"No active design documents found in room '{room_row.slug}'.",
-                hint='Add one with `wr doc add --doc-id design/v1 --kind design --title "Design" --file ...`.',
+                hint='Add one with `wr doc add design/v1 --kind design --title "Design" --file ...`.',
             )
 
         blocks: list[str] = []
@@ -620,19 +992,61 @@ class RoomService:
         *,
         query: str,
         kind_filter: SearchResultKind | None,
+        include_history: bool,
         limit: int,
     ) -> list[RankedSearchHit]:
-        """Dispatch search across docs and/or decisions modules and merge by rank."""
+        """Dispatch search across requested modules with live hydration and merge by rank."""
+        if kind_filter == SearchResultKind.DOC:
+            return doc_service.search_sections(
+                session, query=query, kind=None, limit=limit, include_history=include_history
+            )
+        if kind_filter in (SearchResultKind.RESEARCH, SearchResultKind.NOTE, SearchResultKind.DESIGN):
+            return doc_service.search_sections(
+                session,
+                query=query,
+                kind=DocKind(kind_filter.value),
+                limit=limit,
+                include_history=include_history,
+            )
         if kind_filter == SearchResultKind.DECISION:
-            return decision_service.search_decisions(session, query=query, limit=limit)
-        if kind_filter is not None:
-            return doc_service.search_sections(session, query=query, kind=DocKind(kind_filter.value), limit=limit)
+            return decision_service.search_decisions(session, query=query, limit=limit, include_history=include_history)
+        if kind_filter == SearchResultKind.TICKET:
+            return ticket_service.search_tickets(session, query=query, limit=limit, include_history=include_history)
+        if kind_filter == SearchResultKind.FOG:
+            return fog_service.search_fog(session, query=query, limit=limit, include_history=include_history)
+        if kind_filter == SearchResultKind.OUT:
+            return list(out_service.search_out(session, query=query, limit=limit))
 
-        combined = doc_service.search_sections(session, query=query, kind=None, limit=limit) + (
-            decision_service.search_decisions(session, query=query, limit=limit)
-        )
-        combined.sort(key=lambda item: (item.rank, item.hit.id, item.hit.section_id or 0))
-        return combined[:limit]
+        channel_results: list[tuple[float, list[RankedSearchHit]]] = [
+            (
+                0.004,
+                decision_service.search_decisions(session, query=query, limit=limit, include_history=include_history),
+            ),
+            (0.003, list(out_service.search_out(session, query=query, limit=limit))),
+            (
+                0.002,
+                fog_service.search_fog(session, query=query, limit=limit, include_history=include_history),
+            ),
+            (
+                0.001,
+                ticket_service.search_tickets(session, query=query, limit=limit, include_history=include_history),
+            ),
+            (
+                0.0,
+                doc_service.search_sections(
+                    session, query=query, kind=None, limit=limit, include_history=include_history
+                ),
+            ),
+        ]
+        # Fuse per-channel ranks via Reciprocal Rank Fusion so large doc tables do not drown
+        # smaller authority tables (decisions, out, fog, tickets) due to BM25 IDF scaling.
+        fused: list[RankedSearchHit] = []
+        for channel_bonus, hits in channel_results:
+            for idx, item in enumerate(hits):
+                fused_rank = item.rank if item.rank <= -1000.0 else -(1.0 / (10.0 + idx)) - channel_bonus
+                fused.append(RankedSearchHit(hit=item.hit, rank=fused_rank))
+        fused.sort(key=lambda item: (item.rank, item.hit.id, item.hit.section_id or 0))
+        return fused[:limit]
 
     def _collect_table_links(
         self: RoomService,
@@ -688,7 +1102,7 @@ class RoomService:
         session: Session,
         clean_target: str,
     ) -> tuple[EntityKind, str, list[tuple[EntityKind, str]]]:
-        """Identify which entity a `wr links` argument refers to, plus any path/ID aliases."""
+        """Identify which entity a `--links` target refers to, plus any path/ID aliases."""
         doc = doc_service.get_doc(session, clean_target)
         if doc is not None:
             return EntityKind.DOC, doc.doc_id, []
@@ -717,7 +1131,7 @@ class RoomService:
         if row is None:
             raise NotFoundError(
                 "Room metadata row is missing from this database.",
-                hint="Initialize the room with `wr init <slug>`.",
+                hint="Initialize the room with `wr room init <slug> --destination ...`.",
             )
         return row
 
@@ -734,7 +1148,7 @@ class RoomService:
         except ValueError as exc:
             raise ValidationError(
                 f"Unknown search kind '{cleaned}'.",
-                hint="Use one of: research, note, design, decision.",
+                hint="Use one of: doc, decision, fog, ticket, out.",
             ) from exc
 
     @staticmethod
@@ -746,19 +1160,6 @@ class RoomService:
                 continue
             seen.add(key)
             target.append(item)
-
-    @staticmethod
-    def _detect_slug_from_cwd(settings: WarRoomSettings, *, cwd: Path | None) -> str | None:
-        """If `cwd` lies inside `<wr_home>/.war-rooms/<slug>/...`, return `<slug>`."""
-        current = (cwd or Path.cwd()).resolve()
-        war_rooms_root = settings.war_rooms_dir.resolve()
-        try:
-            rel = current.relative_to(war_rooms_root)
-        except ValueError:
-            return None
-        if not rel.parts:
-            return None
-        return rel.parts[0]
 
     @staticmethod
     def _extract_frontier_bullets(frontier_text: str) -> list[str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Callable
 
 from pydantic import BaseModel, Field
@@ -47,6 +48,14 @@ def estimate_tokens(text: str) -> int:
 def compute_text_hash(text: str) -> str:
     """Return a stable SHA-256 hex digest for normalized text comparisons."""
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def normalize_slug(raw: str) -> str:
+    """Normalize a topic or phase slug: strip, NFC, lowercase, dash-separated, collapsed."""
+    cleaned = unicodedata.normalize("NFC", raw.strip()).lower()
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", cleaned)
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    return cleaned.strip("-")
 
 
 def slugify_identifier(raw_text: str, *, max_length: int = 48) -> str:

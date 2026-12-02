@@ -1,904 +1,299 @@
-"""In-process CLI tests exercising `wr.cli.app.main` against real temp WR_HOME dirs (zero mocks)."""
+"""In-process CLI integration tests via `invoke_wr` for the v2 13-verb CLI."""
 
 from __future__ import annotations
 
-import io
 import json
-import sys
 from pathlib import Path
 
-import pytest
-
-from wr.cli.app import main as wr_main
+from tests.conftest import invoke_wr
 
 
-def _invoke(
-    argv: list[str],
-    *,
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    cwd: Path | None = None,
-    stdin_text: str | None = None,
-    wr_room: str | None = None,
-) -> tuple[int, str, str]:
-    """Run `wr_main(argv)` in-process with isolated `WR_HOME`, cwd, and optional stdin."""
-    monkeypatch.setenv("WR_HOME", str(wr_home))
-    if wr_room is None:
-        monkeypatch.delenv("WR_ROOM", raising=False)
-    else:
-        monkeypatch.setenv("WR_ROOM", wr_room)
-    monkeypatch.chdir(cwd or wr_home)
-    if stdin_text is not None:
-        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin_text))
-
-    try:
-        code = wr_main(argv)
-    except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 1
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
+def _run_json(wr_home: Path, args: list[str], *, input_text: str | None = None) -> dict:
+    result = invoke_wr(args + ["--json"], wr_home=wr_home, input_text=input_text)
+    assert result.exit_code == 0, f"cmd={args} failed: stdout={result.stdout!r} stderr={result.stderr!r}"
+    return json.loads(result.stdout)
 
 
-def test_inprocess_help_and_actionable_parser_errors(
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Test empty args, `--help`, unknown commands, missing required flags, and invalid choices."""
-    code, out, _ = _invoke([], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Room & lifecycle:" in out
+def _run_text(wr_home: Path, args: list[str], *, input_text: str | None = None) -> str:
+    result = invoke_wr(args, wr_home=wr_home, input_text=input_text)
+    assert result.exit_code == 0, f"cmd={args} failed: stdout={result.stdout!r} stderr={result.stderr!r}"
+    return result.stdout
 
-    code, out, _ = _invoke(["--help"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and len(out.splitlines()) <= 50
 
-    code, _, err = _invoke(["resum"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 2 and "Did you mean 'resume'?" in err
+def test_full_cli_lifecycle_inprocess(tmp_path: Path) -> None:
+    """Exercise all 13 v2 CLI verbs in-process and assert clean JSON + text contracts."""
+    root = tmp_path / "home"
+    root.mkdir()
+    room = "cli-room"
 
-    code, _, err = _invoke(["ticket", "add"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 2 and "Hint:" in err
+    # 1. Room init, list, show, destination, rules
+    init_data = _run_json(root, ["room", "init", room, "--destination", "Ship CLI v2"])
+    assert init_data["room"]["slug"] == room
+    assert init_data["room"]["phase"] == "explore"
 
-    code, _, err = _invoke(
-        ["ticket", "add", "--title", "x", "--type", "bad"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
+    assert room in _run_text(root, ["room", "list"])
+    assert "Ship CLI v2" in _run_text(root, ["room", "show", "-r", room])
+
+    _run_text(root, ["room", "destination", "Ship clean v2", "-r", room])
+    _run_text(root, ["rule", "add", "Keep stdout concise.", "-r", room])
+    assert "Keep stdout concise." in _run_text(root, ["rule", "list", "-r", room])
+
+    # 2. Phase plan, set, list, history
+    _run_text(root, ["phase", "plan", "design", "--desc", "Architecture", "-r", room])
+    _run_text(root, ["phase", "set", "design", "--goal", "Lock API", "--note", "ready", "-r", room])
+    assert "design" in _run_text(root, ["phase", "history", "-r", room])
+    assert "* design" in _run_text(root, ["phase", "list", "-r", room])
+
+    # 3. Docs add, update, list, read outline/section/full, search, archive
+    md_v1 = "## Overview\nUse SQLite WAL.\n\n## Tradeoffs\nSingle file wins.\n"
+    _run_text(
+        root,
+        ["doc", "add", "research/storage", "--kind", "research", "--title", "Storage", "--stdin", "-r", room],
+        input_text=md_v1,
     )
-    assert code == 2 and "Valid options:" in err
-
-    code, _, err = _invoke(["list", "--bogus-flag"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 2 and "Check flag spelling" in err
-
-
-def test_inprocess_full_cli_surface_human_and_json(
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Exercise every CLI command in both human text mode and `--json` mode end-to-end."""
-    # Empty list
-    code, out, _ = _invoke(["list"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "No war rooms found" in out
-
-    # Init (human + idempotent re-init + json)
-    code, out, _ = _invoke(
-        ["init", "alpha", "--destination", "Ship CLI"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
+    _run_text(
+        root,
+        ["doc", "add", "design/architecture", "--kind", "design", "--title", "Design", "--stdin", "-r", room],
+        input_text="## Core\nUse SQLite WAL.\n",
     )
-    assert code == 0 and "initialized" in out
-
-    code, out, err = _invoke(["init", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "existing" in out and "Warning:" in err
-
-    code, out, _ = _invoke(["init", "beta", "--json"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and json.loads(out)["room"]["slug"] == "beta"
-
-    # Phase history empty -> set -> history (human + json)
-    code, out, _ = _invoke(["phase", "history", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "No phase transitions" in out
-
-    code, out, _ = _invoke(
-        [
-            "phase",
-            "set",
-            "-r",
-            "alpha",
-            "--phase",
-            "build",
-            "--goal",
-            "Finish v1",
-            "--note",
-            "Ready",
-            "--frontier",
-            "- Ship CLI\n- Verify QA",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
+    md_v2 = md_v1 + "\n## Benchmarks\nWAL handles 10k reads/sec.\n"
+    _run_text(
+        root,
+        ["doc", "update", "research/storage", "--title", "Storage v2", "--stdin", "-r", room],
+        input_text=md_v2,
     )
-    assert code == 0 and "phase=build" in out
+    assert "research/storage" in _run_text(root, ["doc", "list", "-r", room])
+    assert "Benchmarks" in _run_text(root, ["read", "research/storage", "--outline", "-r", room])
+    assert "10k reads/sec" in _run_text(root, ["read", "research/storage", "--section", "Benchmarks", "-r", room])
+    assert "Storage v2" in _run_text(root, ["read", "research/storage", "--full", "-r", room])
 
-    code, out, _ = _invoke(["phase", "history", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Finish v1" in out
-
-    # Ready empty
-    code, out, _ = _invoke(["ready", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "No unblocked open tickets" in out
-
-    # Tickets: add (with blocks & discovered-from), ready, claim, close, human + json + error
-    code, out, _ = _invoke(
+    # 4. Tickets add, list, ready, claim, unclaim, close, reopen
+    _run_text(
+        root,
         [
             "ticket",
             "add",
-            "-r",
-            "alpha",
-            "--id",
-            "t-grill",
+            "01",
+            "--type",
+            "research",
             "--title",
-            "Grill tokenizer",
+            "Benchmark SQLite",
+            "--question",
+            "Is WAL fast enough?",
+            "-r",
+            room,
+        ],
+    )
+    _run_text(
+        root,
+        [
+            "ticket",
+            "add",
+            "02",
             "--type",
             "grilling",
+            "--title",
+            "Pick DB engine",
             "--question",
-            "Use Porter stemming?",
+            "SQLite or Postgres?",
+            "--blocked-by",
+            "01",
+            "-r",
+            room,
         ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
     )
-    assert code == 0 and "t-grill" in out
+    assert "01" in _run_text(root, ["ticket", "list", "-r", room])
+    ready_out = _run_text(root, ["ready", "-r", room])
+    assert "01" in ready_out and "02" not in ready_out
 
-    code, out, _ = _invoke(
+    _run_text(root, ["ticket", "claim", "01", "--assignee", "agent-a", "-r", room])
+    _run_text(root, ["ticket", "unclaim", "01", "-r", room])
+    _run_text(
+        root,
         [
             "ticket",
-            "add",
+            "close",
+            "01",
+            "--answer",
+            "WAL is 10x faster than required.",
+            "--decide",
+            "Use SQLite WAL",
+            "--topic",
+            "storage",
+            "--new-topic",
             "-r",
-            "alpha",
-            "--id",
-            "t-impl",
-            "--title",
-            "Build parser",
-            "--type",
-            "impl",
-            "--blocked-by",
-            "t-grill",
-            "--discovered-from",
-            "t-grill",
+            room,
         ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
     )
-    assert code == 0 and "t-impl" in out
+    assert "01" in _run_text(root, ["ticket", "list", "--all", "-r", room])
+    assert "01" in _run_text(root, ["read", "01", "-r", room])
 
-    code, out, _ = _invoke(["ready", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "t-grill" in out and "t-impl" not in out
+    # 5. Grill unlocked ticket 02
+    grill_text = _run_text(root, ["grill", "02", "-r", room])
+    assert "Pick DB engine" in grill_text
+    assert "SQLite or Postgres?" in grill_text
 
-    code, out, _ = _invoke(
-        ["ticket", "claim", "t-grill", "-r", "alpha", "--assignee", "caio"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Claimed t-grill" in out
-
-    # Double claim -> JSON error format & human error format
-    code, _, err = _invoke(
-        ["ticket", "claim", "t-grill", "-r", "alpha", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 1 and json.loads(err)["code"] == "conflict"
-
-    code, _, err = _invoke(
-        ["ticket", "claim", "t-grill", "-r", "alpha"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 1 and "Error:" in err and "Hint:" in err
-
-    # Docs: add via --stdin, add via --file, update, search, read (full/outline/section/ticket/decision), links
-    code, out, _ = _invoke(
+    # 6. Decisions add, supersede, read, search, read --links
+    d2 = _run_json(
+        root,
         [
-            "doc",
+            "decision",
             "add",
-            "-r",
-            "alpha",
-            "--doc-id",
-            "research/porter",
-            "--kind",
-            "research",
-            "--title",
-            "Porter Research",
-            "--stdin",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-        stdin_text="## Stemming\nPorter stemming works well for [[t-grill]].\n\n### Bench\nSub-ms latency.\n",
-    )
-    assert code == 0 and "Added doc research/porter" in out
-
-    design_src = wr_home / "spec.md"
-    design_src.write_text("# v1 Spec\n\n## Core\nSQLModel tables.\n", encoding="utf-8")
-    code, out, _ = _invoke(
-        [
-            "doc",
-            "add",
-            "-r",
-            "alpha",
-            "--doc-id",
-            "design/v1",
-            "--kind",
-            "design",
-            "--title",
-            "v1 Spec",
-            "--file",
-            str(design_src),
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "design/v1" in out
-
-    code, out, _ = _invoke(
-        ["doc", "update", "-r", "alpha", "--doc-id", "research/porter", "--title", "Porter Research v2"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Updated doc research/porter" in out
-
-    # Search human + no hits + decision search
-    code, out, _ = _invoke(
-        ["search", "stemming", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "research/porter" in out
-
-    code, out, _ = _invoke(
-        ["search", "zzzznonexistent", "-r", "alpha"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "No matches" in out
-
-    # Decisions: decide, supersede, grill (human + json), read D#, search --kind decision
-    code, out, _ = _invoke(
-        [
-            "decide",
-            "-r",
-            "alpha",
-            "--summary",
-            "Try unicode61",
+            "Use FTS5 unicode61",
             "--detail",
-            "Initial",
+            "Fast token search.",
             "--topic",
             "search",
+            "--new-topic",
             "--ticket",
-            "t-grill",
+            "02",
+            "-r",
+            room,
         ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
     )
-    assert code == 0 and "Recorded D1" in out
-
-    code, out, _ = _invoke(
-        ["supersede", "D1", "-r", "alpha", "--replacement-summary", "Lock Porter tokenizer"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Superseded D1 -> D2" in out
-
-    code, out, _ = _invoke(
-        ["search", "D2", "-r", "alpha", "--kind", "decision", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and json.loads(out)["hits"][0]["id"] == "D2"
-
-    code, out, _ = _invoke(["grill", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Target ticket: t-grill" in out
-
-    # Read variants in human mode
-    code, out, _ = _invoke(
-        ["read", "research/porter", "-r", "alpha", "--outline"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "Stemming" in out
-
-    code, out, _ = _invoke(
-        ["read", "research/porter", "-r", "alpha", "--section", "Bench"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Sub-ms latency." in out
-
-    code, out, _ = _invoke(
-        ["read", "research/porter", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "Porter Research v2" in out
-
-    code, out, _ = _invoke(["read", "D1", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "superseded by D2" in out
-
-    code, out, _ = _invoke(["read", "t-grill", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Assignee: caio" in out
-
-    # Links human mode across doc & ticket
-    code, out, _ = _invoke(["links", "t-grill", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Links for ticket:t-grill" in out
-
-    # Close ticket (first + idempotent)
-    code, out, _ = _invoke(
-        ["ticket", "close", "t-grill", "-r", "alpha", "--answer", "Locked Porter"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Closed t-grill" in out
-
-    code, out, _ = _invoke(
-        ["ticket", "close", "t-grill", "-r", "alpha", "--answer", "Locked Porter"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "idempotent" in out
-
-    # Artifacts: add, freeze, archive (blocked vs allowed)
-    sample_art = wr_home / "diagram.txt"
-    sample_art.write_text("diagram", encoding="utf-8")
-    code, out, _ = _invoke(
+    assert d2["id"] == "D2"
+    d3 = _run_json(
+        root,
         [
+            "decision",
+            "supersede",
+            "D2",
+            "--summary",
+            "Use FTS5 porter unicode61",
+            "--detail",
+            "Stemming improves recall.",
+            "--topic",
+            "search",
+            "-r",
+            room,
+        ],
+    )
+    assert d3["replaced_by_id"] == "D3"
+    assert "Use FTS5 porter unicode61" in _run_text(root, ["read", "D3", "-r", room])
+    assert "D3" in _run_text(root, ["read", "D3", "--links", "-r", room])
+
+    search_out = _run_text(root, ["search", "SQLite", "-r", room])
+    assert "research/storage" in search_out
+
+    # 7. Fog & Out-of-scope
+    _run_text(root, ["fog", "add", "Should we support CSV export?", "-r", room])
+    assert "F1" in _run_text(root, ["fog", "list", "-r", room])
+    assert "CSV export" in _run_text(root, ["fog", "show", "F1", "-r", room])
+    _run_text(root, ["fog", "resolve", "F1", "--out", "CSV export", "-r", room])
+    assert "F1" in _run_text(root, ["fog", "list", "--all", "-r", room])
+
+    _run_text(root, ["out", "add", "GraphQL API", "--why", "CLI only", "-r", room])
+    assert "GraphQL API" in _run_text(root, ["out", "list", "-r", room])
+
+    # 8. Artifacts under `room artifact` (add, freeze, archive)
+    proto_src = tmp_path / "bench.py"
+    proto_src.write_text("print('ok')\n", encoding="utf-8")
+    _run_text(
+        root,
+        [
+            "room",
             "artifact",
             "add",
-            "artifacts/diagram.txt",
-            "-r",
-            "alpha",
+            "prototypes/bench.py",
             "--kind",
+            "prototype",
+            "--ticket",
+            "01",
+            "--file",
+            str(proto_src),
+            "-r",
+            room,
+        ],
+    )
+    _run_text(root, ["room", "artifact", "freeze", "prototypes/bench.py", "-r", room])
+    _run_text(
+        root,
+        [
+            "room",
             "artifact",
+            "add",
+            "prototypes/scratch.py",
+            "--kind",
+            "prototype",
             "--file",
-            str(sample_art),
-            "--note",
-            "Arch sketch",
+            str(proto_src),
+            "-r",
+            room,
         ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
     )
-    assert code == 0 and "Registered artifact" in out
+    _run_text(root, ["room", "artifact", "archive", "prototypes/scratch.py", "-r", room])
 
-    code, out, _ = _invoke(
-        ["artifact", "freeze", "artifacts/diagram.txt", "-r", "alpha"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Frozen artifact" in out
+    # 9. Resume, Export, Backup, Cleanse, Reopen, Archive doc
+    resume_text = _run_text(root, ["resume", "-r", room])
+    assert "phase=design" in resume_text
+    assert "Use SQLite WAL" in resume_text
 
-    code, out, _ = _invoke(
-        ["artifact", "add", "prototypes/disposable", "-r", "alpha", "--kind", "prototype", "--note", "Temp"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    code, out, _ = _invoke(
-        ["artifact", "archive", "prototypes/disposable", "-r", "alpha"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Archived prototype" in out
+    export_design = tmp_path / "DESIGN.md"
+    _run_text(root, ["room", "export", "--design", "--out", str(export_design), "-r", room])
+    assert "Use SQLite WAL" in export_design.read_text(encoding="utf-8")
 
-    # Cleanse human output across dry-run, apply, and prune --trash
-    orphan_dir = wr_home / ".war-rooms" / "alpha" / "prototypes" / "junk-orphan"
-    orphan_dir.mkdir(parents=True)
-    (orphan_dir / "junk.bin").write_bytes(b"1" * 2048)
+    export_snapshot = _run_json(root, ["room", "export", "-r", room])
+    assert export_snapshot["room"]["slug"] == room
+    assert len(export_snapshot["active_decisions"]) >= 1
 
-    code, out, _ = _invoke(["cleanse", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "junk-orphan" in out
+    backup_out = tmp_path / "backup.db"
+    _run_text(root, ["room", "backup", "--out", str(backup_out), "-r", room])
+    assert backup_out.exists()
 
-    code, out, _ = _invoke(
-        ["cleanse", "-r", "alpha", "--apply"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "mode=apply" in out
+    _run_text(root, ["room", "cleanse", "-r", room])
+    _run_text(root, ["room", "cleanse", "--apply", "--prune-prototypes", "--trash", "-r", room])
 
-    code, out, _ = _invoke(
-        ["cleanse", "-r", "alpha", "--apply", "--prune-prototypes", "--trash"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Pruned prototype paths" in out and "trash:" in out
+    _run_text(root, ["ticket", "reopen", "01", "--reason", "Check concurrency", "-r", room])
+    _run_text(root, ["doc", "archive", "research/storage", "-r", room])
 
-    # Resume, list, backup, export (--design stdout, --design --out, --design --json, JSON --out)
-    code, out, _ = _invoke(["resume", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Room: alpha" in out and "Next ready:" in out
 
-    code, out, _ = _invoke(["list"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and len(out.strip().splitlines()) == 2
+def test_cli_error_paths_return_nonzero_and_json_error(tmp_path: Path) -> None:
+    """Missing room, unknown IDs, bad flags produce structured non-zero exits."""
+    root = tmp_path / "home"
+    root.mkdir()
 
-    code, out, _ = _invoke(["backup", "-r", "alpha"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Backed up 'alpha'" in out
+    res_missing = invoke_wr(["resume", "--json"], wr_home=root)
+    assert res_missing.exit_code == 1
+    assert "not_found" in res_missing.stderr
 
-    code, out, _ = _invoke(
-        ["export", "-r", "alpha", "--design"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys
-    )
-    assert code == 0 and "SQLModel tables." in out
+    _run_json(root, ["room", "init", "err-room", "--destination", "Test errors"])
 
-    design_out = wr_home / "out-design.md"
-    code, out, _ = _invoke(
-        ["export", "-r", "alpha", "--design", "--out", str(design_out)],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Exported 1 design doc" in out
+    res_not_found = invoke_wr(["read", "nonexistent/doc", "-r", "err-room", "--json"], wr_home=root)
+    assert res_not_found.exit_code == 1
+    assert "not_found" in res_not_found.stderr
 
-    code, out, _ = _invoke(
-        ["export", "-r", "alpha", "--design", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and json.loads(out)["doc_count"] == 1
+    res_bad_resolve = invoke_wr(["fog", "resolve", "F99", "-r", "err-room"], wr_home=root)
+    assert res_bad_resolve.exit_code != 0
 
-    json_out = wr_home / "summary.json"
-    code, out, _ = _invoke(
-        ["export", "-r", "alpha", "--out", str(json_out)],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and json_out.is_file()
-
-    # Global `--text` overrides `--json`
-    code, out, _ = _invoke(
-        ["list", "--json", "--text"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "phase=" in out
-
-    # Doc input validation errors
-    code, _, err = _invoke(
-        ["doc", "add", "-r", "alpha", "--doc-id", "note/x", "--kind", "note", "--title", "X"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 2 and "--stdin" in err
-
-    code, _, err = _invoke(
+    res_ambiguous_doc = invoke_wr(
         [
             "doc",
             "add",
-            "-r",
-            "alpha",
-            "--doc-id",
-            "note/x",
+            "notes/a",
             "--kind",
             "note",
             "--title",
-            "X",
+            "A",
             "--stdin",
             "--file",
-            str(design_src),
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 2 and "not both" in err
-
-    code, _, err = _invoke(
-        [
-            "doc",
-            "add",
+            str(tmp_path / "x.md"),
             "-r",
-            "alpha",
-            "--doc-id",
-            "note/x",
-            "--kind",
-            "note",
-            "--title",
-            "X",
-            "--file",
-            str(wr_home / "missing.md"),
+            "err-room",
         ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
+        wr_home=root,
     )
-    assert code == 1 and "not found" in err
+    assert res_ambiguous_doc.exit_code != 0
 
 
-def test_doc_add_and_update_extract_ticket_links_as_ticket_kind(
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """`wr doc add` and `wr doc update` classify `[[ticket-id]]` and bare ticket IDs as `dst_kind='ticket'`."""
-    assert _invoke(["init", "links-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)[0] == 0
-    for ticket_id, title in (
-        ("impl-01", "Build storage layer"),
-        ("impl-02", "Wire link extractor"),
-        ("impl-03", "Ship validation"),
-    ):
-        code, _, _ = _invoke(
-            ["ticket", "add", "-r", "links-room", "--id", ticket_id, "--title", title, "--type", "impl"],
-            wr_home=wr_home,
-            monkeypatch=monkeypatch,
-            capsys=capsys,
-        )
-        assert code == 0
+def test_cli_global_flags_work_before_and_after_subcommands(tmp_path: Path) -> None:
+    """Global flags (`-r`, `--json`, `--full`) work in any position on the command line."""
+    root = tmp_path / "home"
+    root.mkdir()
+    _run_json(root, ["room", "init", "pos-room", "--destination", "Flag position test"])
 
-    # `wr doc add` with both [[ticket-id]] wikilink and bare ticket ID
-    code, _, _ = _invoke(
-        [
-            "doc",
-            "add",
-            "-r",
-            "links-room",
-            "--doc-id",
-            "research/ticket-refs",
-            "--kind",
-            "research",
-            "--title",
-            "Ticket Refs",
-            "--stdin",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-        stdin_text="## Citations\nSee [[impl-01]] and bare impl-02 for implementation notes.\n",
-    )
-    assert code == 0
-
-    code, out, _ = _invoke(
-        ["links", "research/ticket-refs", "-r", "links-room", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    add_outbound = {(item["dst_kind"], item["dst_id"]) for item in json.loads(out)["outbound"]}
-    assert ("ticket", "impl-01") in add_outbound
-    assert ("ticket", "impl-02") in add_outbound
-    assert ("doc", "impl-01") not in add_outbound
-
-    # Inbound links from the cited ticket also reflect `dst_kind='ticket'`
-    code, out, _ = _invoke(
-        ["links", "impl-02", "-r", "links-room", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    inbound_impl_02 = json.loads(out)["inbound"]
-    assert any(
-        item["src_kind"] == "doc" and item["src_id"] == "research/ticket-refs" and item["dst_kind"] == "ticket"
-        for item in inbound_impl_02
-    )
-
-    # `wr doc update` replaces links and classifies new [[ticket-id]] + bare ticket ID as `dst_kind='ticket'`
-    code, _, _ = _invoke(
-        ["doc", "update", "-r", "links-room", "--doc-id", "research/ticket-refs", "--stdin"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-        stdin_text="## Updated Citations\nNow tracking [[impl-02]] alongside impl-03.\n",
-    )
-    assert code == 0
-
-    code, out, _ = _invoke(
-        ["links", "research/ticket-refs", "-r", "links-room", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    updated_outbound = {(item["dst_kind"], item["dst_id"]) for item in json.loads(out)["outbound"]}
-    assert updated_outbound == {("ticket", "impl-02"), ("ticket", "impl-03")}
-
-    # Title-only `wr doc update` preserves `dst_kind='ticket'` links when rebuilding from existing body
-    code, _, _ = _invoke(
-        [
-            "doc",
-            "update",
-            "-r",
-            "links-room",
-            "--doc-id",
-            "research/ticket-refs",
-            "--title",
-            "Ticket Refs v2",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-
-    code, out, _ = _invoke(
-        ["links", "research/ticket-refs", "-r", "links-room", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    title_only_outbound = {(item["dst_kind"], item["dst_id"]) for item in json.loads(out)["outbound"]}
-    assert title_only_outbound == {("ticket", "impl-02"), ("ticket", "impl-03")}
-
-
-def test_inprocess_fog_out_room_and_required_room_flag(
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Exercise fog/out/room CLI paths and mandatory `-r` on room-scoped commands."""
-    _invoke(
-        ["init", "scope-room", "--destination", "Dest v1", "--notes", "init notes"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    code, _, err = _invoke(["resume"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code != 0 and "-r" in err
-
-    code, out, _ = _invoke(
-        ["fog", "add", "-r", "scope-room", "Hook ordering unclear"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "F1" in out
-
-    code, out, _ = _invoke(["fog", "list", "-r", "scope-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "Hook ordering" in out
-
-    _invoke(
-        ["out", "add", "-r", "scope-room", "Company wiki", "--why", "Local only"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    code, out, _ = _invoke(["out", "list", "-r", "scope-room"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-    assert code == 0 and "O1" in out and "Company wiki" in out
-
-    _invoke(
-        ["room", "destination", "-r", "scope-room", "Dest v2"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    code, out, _ = _invoke(
-        ["room", "show", "-r", "scope-room"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Dest v2" in out and "History" in out
-
-    code, out, _ = _invoke(
-        ["fog", "resolve", "F1", "-r", "scope-room", "--drop", "Not actionable"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    code, out, _ = _invoke(
-        ["fog", "show", "F1", "-r", "scope-room"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "drop" in out.lower()
-
-    code, _, err = _invoke(
-        ["ticket", "add", "-r", "scope-room", "--title", "No mode", "--type", "task"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code != 0 and "mode" in err.lower()
-
-    code, out, _ = _invoke(
-        ["resume", "-r", "scope-room", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    payload = json.loads(out)
-    assert payload["notes"] == "init notes"
-    assert payload["out_of_scope_count"] == 1
-
-    code, _, err = _invoke(
-        [
-            "ticket",
-            "add",
-            "-r",
-            "scope-room",
-            "--title",
-            "Bad",
-            "--type",
-            "research",
-            "--mode",
-            "afk",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code != 0 and "only valid for type `task`" in err
-
-
-def test_inprocess_ticket_list_reopen_unclaim_and_doc_archive(
-    wr_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Exercise wr ticket list, reopen, unclaim, and wr doc archive including refusal paths."""
-    _invoke(["init", "verbs-room", "--destination", "Verbs"], wr_home=wr_home, monkeypatch=monkeypatch, capsys=capsys)
-
-    _invoke(
-        [
-            "ticket",
-            "add",
-            "-r",
-            "verbs-room",
-            "--id",
-            "gate",
-            "--title",
-            "Gate",
-            "--type",
-            "research",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        [
-            "ticket",
-            "add",
-            "-r",
-            "verbs-room",
-            "--id",
-            "work",
-            "--title",
-            "Work",
-            "--type",
-            "impl",
-            "--blocked-by",
-            "gate",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        [
-            "ticket",
-            "add",
-            "-r",
-            "verbs-room",
-            "--id",
-            "done",
-            "--title",
-            "Done",
-            "--type",
-            "impl",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        ["ticket", "close", "done", "-r", "verbs-room", "--answer", "Finished"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    _invoke(
-        ["ticket", "claim", "work", "-r", "verbs-room", "--assignee", "agent-1"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-
-    code, out, _ = _invoke(
-        ["ticket", "list", "-r", "verbs-room"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0
-    assert "gate | research" in out
-    assert "work | impl" in out and "| gate |" in out
-    assert "done |" not in out
-
-    code, out, _ = _invoke(
-        ["ticket", "list", "-r", "verbs-room", "--all", "--json"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    payload = json.loads(out)
-    assert "tickets" in payload
-    assert any(row["public_id"] == "done" for row in payload["tickets"])
-
-    code, out, _ = _invoke(
-        ["ticket", "reopen", "done", "-r", "verbs-room", "--reason", "Follow-up"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Reopened done" in out
-
-    code, _, err = _invoke(
-        ["ticket", "reopen", "gate", "-r", "verbs-room", "--reason", "Nope"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 1 and "Hint:" in err and "Only closed" in err
-
-    code, out, _ = _invoke(
-        ["ticket", "unclaim", "work", "-r", "verbs-room", "--reason", "Stalled"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Unclaimed work" in out
-
-    code, _, err = _invoke(
-        ["ticket", "unclaim", "gate", "-r", "verbs-room"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 1 and "in_progress" in err
-
-    _invoke(
-        [
-            "doc",
-            "add",
-            "-r",
-            "verbs-room",
-            "--doc-id",
-            "note/x",
-            "--kind",
-            "note",
-            "--title",
-            "Note",
-            "--stdin",
-        ],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-        stdin_text="## Body\nNote.\n",
-    )
-    code, out, _ = _invoke(
-        ["doc", "archive", "-r", "verbs-room", "note/x"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "Archived doc note/x" in out
-    code, out, _ = _invoke(
-        ["doc", "archive", "-r", "verbs-room", "note/x"],
-        wr_home=wr_home,
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-    )
-    assert code == 0 and "idempotent" in out
+    res_before = invoke_wr(["-r", "pos-room", "--json", "resume"], wr_home=root)
+    res_after = invoke_wr(["resume", "-r", "pos-room", "--json"], wr_home=root)
+    assert res_before.exit_code == 0
+    assert res_after.exit_code == 0
+    assert json.loads(res_before.stdout)["slug"] == "pos-room"
+    assert json.loads(res_after.stdout)["slug"] == "pos-room"

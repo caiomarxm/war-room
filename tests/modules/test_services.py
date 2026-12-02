@@ -235,7 +235,7 @@ def test_docs_fts5_search_boost_update_read_and_links(db_session: Session) -> No
 
     # Kind filter excludes research
     design_only = room_service.search_knowledge(db_session, query="benchmark", kind="design", limit=5)
-    assert all(hit.kind == "design" for hit in design_only.hits)
+    assert all(hit.doc_kind == DocKind.DESIGN for hit in design_only.hits)
 
     # Common kind word ("design") must not overpower strong FTS5 BM25 body matches,
     # and trailing 'm'/'d' characters (e.g. "room") must not be stripped by .md suffix handling.
@@ -462,6 +462,7 @@ def test_build_resume_pack_respects_caps_and_full_flag(db_session: Session) -> N
             phase=phase_cycle[idx % len(phase_cycle)],
             goal=f"Goal {idx}",
             note=f"transition-{idx}",
+            new_phase=True,
         )
     db_session.commit()
 
@@ -527,10 +528,12 @@ def test_fog_out_room_notes_and_ticket_close_extras(db_session: Session) -> None
     )
     assert closed_out.out_entry_id == "O2"
 
-    room_service.set_room_notes(db_session, notes="Brief notes.")
+    from wr.modules.rules.public import rule_service
+
+    rule_service.add_rule(db_session, text="Brief notes.")
     room_service.set_room_destination(db_session, destination="New destination")
     show = room_service.get_room_show(db_session)
-    assert show.room.notes == "Brief notes."
+    assert any(rule.text == "Brief notes." for rule in show.rules)
     assert show.room.destination == "New destination"
     assert len(show.destination_history) >= 1
 

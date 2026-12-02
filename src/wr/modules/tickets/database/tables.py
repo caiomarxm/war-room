@@ -16,7 +16,7 @@ class TicketRow(SQLModel, table=True):
             name="ck_tickets_type",
         ),
         CheckConstraint(
-            "status IN ('open','in_progress','closed','archived')",
+            "status IN ('open','in_progress','deferred','closed','archived')",
             name="ck_tickets_status",
         ),
         Index("tickets_status", "status"),
@@ -41,6 +41,9 @@ class TicketRow(SQLModel, table=True):
     token_budget_hint: int | None = Field(default=None, nullable=True)
     execution_mode: str | None = Field(default=None, nullable=True)
     source_fog_id: str | None = Field(default=None, nullable=True)
+    until_kind: str | None = Field(default=None, nullable=True)
+    until_target: str | None = Field(default=None, nullable=True)
+    deferred_at: str | None = Field(default=None, nullable=True)
 
 
 class TicketEdgeRow(SQLModel, table=True):

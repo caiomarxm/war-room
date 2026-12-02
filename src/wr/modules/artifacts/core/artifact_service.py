@@ -54,20 +54,33 @@ class ArtifactService:
                 )
             self._copy_source_file_safely(payload.source_file, room_dir=room_dir, rel_path=normalized_rel)
 
-        artifact_id = self._allocate_artifact_id(session, normalized_rel, explicit_id=payload.artifact_id)
         now = utc_now_iso()
-        row = ArtifactRow(
-            artifact_id=artifact_id,
-            rel_path=normalized_rel,
-            kind=payload.kind.value,
-            mime=mime_type,
-            status=ArtifactStatus.ACTIVE.value,
-            description=payload.note.strip(),
-            linked_doc_id=linked_doc_id,
-            created_at=now,
-            updated_at=now,
-        )
-        saved = artifact_repository.save_row(session, row)
+        existing_by_path = artifact_repository.get_by_id_or_path(session, normalized_rel)
+        if existing_by_path is not None and existing_by_path.rel_path == normalized_rel:
+            existing_by_path.kind = payload.kind.value
+            existing_by_path.mime = mime_type
+            if existing_by_path.status == ArtifactStatus.ARCHIVED.value:
+                existing_by_path.status = ArtifactStatus.ACTIVE.value
+            if payload.note.strip():
+                existing_by_path.description = payload.note.strip()
+            if linked_doc_id is not None:
+                existing_by_path.linked_doc_id = linked_doc_id
+            existing_by_path.updated_at = now
+            saved = artifact_repository.save_row(session, existing_by_path)
+        else:
+            artifact_id = self._allocate_artifact_id(session, normalized_rel, explicit_id=payload.artifact_id)
+            row = ArtifactRow(
+                artifact_id=artifact_id,
+                rel_path=normalized_rel,
+                kind=payload.kind.value,
+                mime=mime_type,
+                status=ArtifactStatus.ACTIVE.value,
+                description=payload.note.strip(),
+                linked_doc_id=linked_doc_id,
+                created_at=now,
+                updated_at=now,
+            )
+            saved = artifact_repository.save_row(session, row)
 
         if linked_ticket is not None:
             doc_service.record_link(

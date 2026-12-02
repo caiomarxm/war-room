@@ -1,4 +1,4 @@
-"""Stateless domain service for tickets, dependency edges, ready queue, and atomic claiming."""
+"""Stateless domain service for tickets, dependency edges, deferral/wake, ready queue, and atomic claiming."""
 
 from __future__ import annotations
 
@@ -10,12 +10,16 @@ from wr.commons.ticket_modes import execution_mode_for_type, resolve_execution_m
 from wr.commons.types import (
     TICKET_TYPE_PRIORITY,
     EntityKind,
+    SearchEntityKind,
+    SearchResultKind,
     TicketEdgeType,
     TicketStatus,
     TicketType,
+    UntilKind,
     utc_now_iso,
 )
-from wr.modules.docs.public import doc_service
+from wr.modules.docs.public import RankedSearchHit, SearchHit, doc_service
+from wr.modules.rules.public import rule_service
 from wr.modules.tickets.core.models import (
     ReadyTicketsResult,
     Ticket,
@@ -24,9 +28,11 @@ from wr.modules.tickets.core.models import (
     TicketCloseResult,
     TicketCreateInput,
     TicketCreateResult,
+    TicketDeferResult,
     TicketEdge,
     TicketListItem,
     TicketListResult,
+    TicketReadResult,
     TicketReopenResult,
     TicketStub,
     TicketUnclaimResult,
@@ -36,14 +42,14 @@ from wr.modules.tickets.database.ticket_repository import ticket_repository
 
 
 class TicketService:
-    """Stateless service orchestrating ticket lifecycle, edges, and priority scheduling."""
+    """Stateless service orchestrating ticket lifecycle, deferral/auto-wake, edges, and priority scheduling."""
 
     def add_ticket(
         self: TicketService,
         session: Session,
         payload: TicketCreateInput,
     ) -> TicketCreateResult:
-        """Create an `open` ticket, attach requested dependency edges, and index text citations."""
+        """Create an `open` (or `deferred` with `--until`) ticket, attach edges, and index text citations."""
         clean_title = payload.title.strip()
         if not clean_title:
             raise ValidationError("Ticket title cannot be empty.", hint='Pass `--title "Short task title"`.')
@@ -57,7 +63,18 @@ class TicketService:
 
             fog_service.get_fog(session, source_fog_id)
 
-        # Validate target tickets up front so we fail cleanly before writing partial state.
+        until_kind: UntilKind | None = None
+        until_target: str | None = None
+        if payload.until and payload.until.strip():
+            from wr.modules.rooms.public import room_service
+
+            until_kind, until_target = room_service.resolve_until_target(
+                session,
+                payload.until,
+                new_phase=payload.new_phase,
+                self_ticket_id=public_id,
+            )
+
         blocks_targets = [self._require_ticket_row(session, target_id) for target_id in payload.blocks]
         blocked_by_targets = [self._require_ticket_row(session, target_id) for target_id in payload.blocked_by]
         discovered_target = (
@@ -65,17 +82,21 @@ class TicketService:
         )
 
         now = utc_now_iso()
+        initial_status = TicketStatus.DEFERRED.value if until_kind is not None else TicketStatus.OPEN.value
         row = TicketRow(
             public_id=public_id,
             title=clean_title,
             ticket_type=payload.ticket_type.value,
-            status=TicketStatus.OPEN.value,
+            status=initial_status,
             question=payload.question.strip(),
             answer="",
             created_at=now,
             token_budget_hint=payload.token_budget_hint,
             execution_mode=mode.value,
             source_fog_id=source_fog_id,
+            until_kind=until_kind.value if until_kind is not None else None,
+            until_target=until_target,
+            deferred_at=now if until_kind is not None else None,
         )
         created = ticket_repository.save_row(session, row)
         created_id = int(created.id or 0)
@@ -130,7 +151,69 @@ class TicketService:
             ticket_type=TicketType(created.ticket_type),
             status=TicketStatus(created.status),
             edges_added=edges_added,
+            until_kind=UntilKind(created.until_kind) if created.until_kind else None,
+            until_target=created.until_target,
         )
+
+    def defer_ticket(
+        self: TicketService,
+        session: Session,
+        *,
+        public_id: str,
+        until: str,
+        new_phase: bool = False,
+    ) -> TicketDeferResult:
+        """Defer an open, in-progress, or already-deferred ticket until a phase or another active ticket."""
+        from wr.modules.rooms.public import room_service
+
+        row = self._require_ticket_row(session, public_id)
+        if row.status in (TicketStatus.CLOSED.value, TicketStatus.ARCHIVED.value):
+            raise ConflictError(
+                f"Ticket '{row.public_id}' is {row.status} and cannot be deferred.",
+                hint="Only open, in_progress, or deferred tickets can be deferred.",
+            )
+
+        until_kind, until_target = room_service.resolve_until_target(
+            session,
+            until,
+            new_phase=new_phase,
+            self_ticket_id=row.public_id,
+        )
+        now = utc_now_iso()
+        row.status = TicketStatus.DEFERRED.value
+        row.assignee = None
+        row.claimed_at = None
+        row.until_kind = until_kind.value
+        row.until_target = until_target
+        row.deferred_at = now
+        saved = ticket_repository.save_row(session, row)
+        return TicketDeferResult(
+            public_id=saved.public_id,
+            title=saved.title,
+            status=TicketStatus.DEFERRED,
+            until_kind=until_kind,
+            until_target=until_target,
+            deferred_at=saved.deferred_at or now,
+        )
+
+    def wake_by_target(
+        self: TicketService,
+        session: Session,
+        *,
+        until_kind: UntilKind,
+        until_target: str,
+    ) -> list[str]:
+        """Wake all deferred tickets gated on `(until_kind, until_target)` back to `open`."""
+        rows = ticket_repository.list_deferred_by_target(session, until_kind=until_kind, until_target=until_target)
+        woken: list[str] = []
+        for row in rows:
+            row.status = TicketStatus.OPEN.value
+            row.until_kind = None
+            row.until_target = None
+            row.deferred_at = None
+            ticket_repository.save_row(session, row)
+            woken.append(row.public_id)
+        return woken
 
     def claim_ticket(
         self: TicketService,
@@ -139,7 +222,7 @@ class TicketService:
         public_id: str,
         assignee: str,
     ) -> TicketClaimResult:
-        """Atomically claim an `open`, unclaimed ticket; fail closed if already claimed or closed."""
+        """Atomically claim an `open`, unclaimed ticket and auto-inject active rules for its type."""
         clean_id = public_id.strip()
         clean_assignee = assignee.strip()
         if not clean_assignee:
@@ -153,14 +236,17 @@ class TicketService:
             claimed_at=claimed_at,
         )
         if claimed_row is not None:
+            t_type = TicketType(claimed_row.ticket_type)
+            scoped_rules = rule_service.list_active_rules_for_ticket_type(session, t_type)
             return TicketClaimResult(
                 public_id=claimed_row.public_id,
                 title=claimed_row.title,
-                ticket_type=TicketType(claimed_row.ticket_type),
+                ticket_type=t_type,
                 status=TicketStatus(claimed_row.status),
                 assignee=claimed_row.assignee or clean_assignee,
                 claimed_at=claimed_row.claimed_at or claimed_at,
                 question=claimed_row.question,
+                rules=scoped_rules,
             )
 
         existing = ticket_repository.get_by_public_id(session, clean_id)
@@ -181,10 +267,16 @@ class TicketService:
         public_id: str,
         answer: str = "",
         decide_summary: str | None = None,
+        decide_detail: str | None = None,
+        decide_topic: str = "",
+        decide_new_topic: bool = False,
+        out_what: str | None = None,
         out_why: str | None = None,
     ) -> TicketCloseResult:
-        """Close a ticket; optionally create a linked D# (`--decide`) or out entry (`--out`) atomically."""
-        if decide_summary and out_why:
+        """Close a ticket, optionally record D#/O#, and auto-wake deferred items gated on this ticket."""
+        has_decide = bool(decide_summary and decide_summary.strip())
+        has_out = bool((out_what and out_what.strip()) or (out_why and out_why.strip()))
+        if has_decide and has_out:
             raise ValidationError(
                 "Provide only one of `--decide` or `--out` when closing a ticket.",
                 hint="Close with an answer only, or add a decision, or mark out of scope.",
@@ -213,6 +305,9 @@ class TicketService:
         now = utc_now_iso()
         row.status = TicketStatus.CLOSED.value
         row.closed_at = now
+        row.until_kind = None
+        row.until_target = None
+        row.deferred_at = None
         if cleaned_answer:
             row.answer = cleaned_answer
         saved = ticket_repository.save_row(session, row)
@@ -228,29 +323,46 @@ class TicketService:
 
         decision_result: TicketCloseDecisionResult | None = None
         out_entry_id: str | None = None
-        if decide_summary and decide_summary.strip():
+        if has_decide:
             from wr.modules.decisions.public import DecisionCreateInput, decision_service
 
+            effective_detail = (decide_detail if decide_detail is not None else cleaned_answer).strip()
             created = decision_service.record_decision(
                 session,
                 DecisionCreateInput(
-                    summary=decide_summary.strip(),
-                    detail=cleaned_answer,
-                    topic="",
+                    summary=(decide_summary or "").strip(),
+                    detail=effective_detail,
+                    topic=decide_topic,
+                    new_topic=decide_new_topic,
                     ticket_public_id=saved.public_id,
                 ),
             )
             decision_result = TicketCloseDecisionResult(decision_id=created.id, summary=created.summary)
-        elif out_why and out_why.strip():
+        elif has_out:
             from wr.modules.out.public import out_service
+
+            if out_what and out_what.strip() and out_why and out_why.strip():
+                resolved_what = out_what.strip()
+                resolved_why = out_why.strip()
+            elif out_what and out_what.strip():
+                resolved_what = saved.title
+                resolved_why = out_what.strip()
+            else:
+                resolved_what = saved.title
+                resolved_why = (out_why or "").strip()
 
             out_created = out_service.add_from_ticket_close(
                 session,
-                what=saved.title,
-                why=out_why.strip(),
+                what=resolved_what,
+                why=resolved_why,
                 ticket_public_id=saved.public_id,
             )
             out_entry_id = out_created.id
+
+        woken_tickets = self.wake_by_target(session, until_kind=UntilKind.TICKET, until_target=saved.public_id)
+        from wr.modules.fog.public import fog_service
+
+        woken_fog = fog_service.wake_by_target(session, until_kind=UntilKind.TICKET, until_target=saved.public_id)
 
         return TicketCloseResult(
             public_id=saved.public_id,
@@ -261,6 +373,8 @@ class TicketService:
             idempotent=False,
             decision=decision_result,
             out_entry_id=out_entry_id,
+            woken_tickets=woken_tickets,
+            woken_fog=woken_fog,
         )
 
     def list_tickets(
@@ -268,12 +382,15 @@ class TicketService:
         session: Session,
         *,
         include_all_statuses: bool = False,
+        deferred_only: bool = False,
         status_filters: list[TicketStatus] | None = None,
         type_filters: list[TicketType] | None = None,
     ) -> TicketListResult:
         """Return tickets filtered by status and type for `wr ticket list`."""
         if status_filters:
             statuses = status_filters
+        elif deferred_only:
+            statuses = [TicketStatus.DEFERRED]
         elif include_all_statuses:
             statuses = list(TicketStatus)
         else:
@@ -294,6 +411,8 @@ class TicketService:
                 assignee=row.assignee,
                 execution_mode=execution_mode_for_type(TicketType(row.ticket_type), row.execution_mode),
                 blocked_by=blocker_map.get(int(row.id or 0), []),
+                until_kind=UntilKind(row.until_kind) if row.until_kind else None,
+                until_target=row.until_target,
             )
             for row in rows
         ]
@@ -304,15 +423,10 @@ class TicketService:
         session: Session,
         *,
         public_id: str,
-        reason: str,
+        reason: str = "",
     ) -> TicketReopenResult:
-        """Reopen a `closed` ticket, clearing assignee metadata and appending a reopen note."""
+        """Reopen a `closed` ticket, clearing assignee metadata and optionally appending a reopen note."""
         clean_reason = reason.strip()
-        if not clean_reason:
-            raise ValidationError(
-                "Reopen reason cannot be empty.",
-                hint='Pass `--reason "Why this ticket is open again"` with `wr ticket reopen`.',
-            )
 
         row = self._require_ticket_row(session, public_id)
         if row.status == TicketStatus.ARCHIVED.value:
@@ -330,7 +444,8 @@ class TicketService:
         row.assignee = None
         row.claimed_at = None
         row.closed_at = None
-        row.answer = self._append_ticket_lifecycle_note(row.answer, label="Reopened", reason=clean_reason)
+        if clean_reason:
+            row.answer = self._append_ticket_lifecycle_note(row.answer, label="Reopened", reason=clean_reason)
         saved = ticket_repository.save_row(session, row)
         return TicketReopenResult(
             public_id=saved.public_id,
@@ -368,7 +483,7 @@ class TicketService:
         )
 
     def find_unblocked_ready_tickets(self: TicketService, session: Session) -> ReadyTicketsResult:
-        """Return all unblocked `open` tickets ordered strictly by workflow type priority."""
+        """Return all unblocked `open` tickets ordered strictly by workflow type priority (never deferred)."""
         rows = ticket_repository.find_open_unblocked_tickets(session)
         sorted_rows = sorted(
             rows,
@@ -376,10 +491,57 @@ class TicketService:
         )
         return ReadyTicketsResult(tickets=[self._to_stub(row) for row in sorted_rows])
 
+    def search_tickets(
+        self: TicketService,
+        session: Session,
+        *,
+        query: str,
+        limit: int = 5,
+        include_history: bool = False,
+    ) -> list[RankedSearchHit]:
+        """Search tickets via exact ID boost + `tickets_fts` BM25 with live authority hydration."""
+        matches = ticket_repository.search_tickets(
+            session,
+            raw_query=query,
+            limit=limit,
+            include_history=include_history,
+        )
+        return [
+            RankedSearchHit(
+                hit=SearchHit(
+                    entity_kind=SearchEntityKind.TICKET,
+                    id=row.public_id,
+                    kind=SearchResultKind.TICKET,
+                    status=row.status,
+                    until_target=row.until_target,
+                    heading=f"{row.ticket_type}/{row.status}",
+                    gist=row.title,
+                    section_id=None,
+                    token_est=max(1, (len(row.title) + len(row.question) + len(row.answer)) // 4),
+                ),
+                rank=rank,
+            )
+            for row, rank in matches
+        ]
+
     def get_ticket_by_public_id(self: TicketService, session: Session, public_id: str) -> Ticket | None:
         """Return a ticket domain model by `public_id`, or None when absent."""
         row = ticket_repository.get_by_public_id(session, public_id.strip())
         return self._to_model(row) if row is not None else None
+
+    def get_ticket_read_result(
+        self: TicketService,
+        session: Session,
+        public_id: str,
+        *,
+        include_history: bool = False,
+    ) -> TicketReadResult | None:
+        """Return a `TicketReadResult` with auto-injected scoped rules for `ticket.ticket_type`."""
+        ticket = self.get_ticket_by_public_id(session, public_id)
+        if ticket is None:
+            return None
+        scoped_rules = rule_service.list_active_rules_for_ticket_type(session, ticket.ticket_type)
+        return TicketReadResult(ticket=ticket, rules=scoped_rules, include_history=include_history)
 
     def require_ticket_by_public_id(self: TicketService, session: Session, public_id: str) -> Ticket:
         """Return a ticket domain model by `public_id` or raise `NotFoundError`."""
@@ -389,13 +551,18 @@ class TicketService:
         """Count tickets currently in the `open` state."""
         return ticket_repository.count_tickets_by_status(session, TicketStatus.OPEN)
 
+    def list_deferred_tickets(self: TicketService, session: Session) -> list[TicketStub]:
+        """Return compact stubs for all `deferred` tickets."""
+        rows = ticket_repository.list_tickets_by_statuses(session, [TicketStatus.DEFERRED])
+        return [self._to_stub(row) for row in rows]
+
     def list_active_ticket_stubs(self: TicketService, session: Session) -> list[TicketStub]:
         """Return compact stubs for all `open` and `in_progress` tickets."""
         rows = ticket_repository.list_tickets_by_statuses(session, [TicketStatus.OPEN, TicketStatus.IN_PROGRESS])
         return [self._to_stub(row) for row in rows]
 
     def list_open_grilling_stubs(self: TicketService, session: Session) -> list[TicketStub]:
-        """Return compact stubs for all open `grilling` tickets."""
+        """Return compact stubs for all open/in_progress `grilling` tickets (never deferred)."""
         rows = ticket_repository.list_tickets_by_statuses(session, [TicketStatus.OPEN, TicketStatus.IN_PROGRESS])
         return [self._to_stub(row) for row in rows if row.ticket_type == TicketType.GRILLING.value]
 
@@ -443,11 +610,11 @@ class TicketService:
         if explicit_id is not None:
             candidate = explicit_id.strip()
             if not candidate:
-                raise ValidationError("Explicit `--id` cannot be blank.", hint="Pass `--id impl-01` or omit `--id`.")
+                raise ValidationError("Ticket ID cannot be blank.", hint="Pass a readable ID like `impl-01`.")
             if ticket_repository.get_by_public_id(session, candidate) is not None:
                 raise ConflictError(
                     f"Ticket ID '{candidate}' already exists.",
-                    hint="Choose a unique `--id` or omit it to auto-generate one.",
+                    hint="Choose a unique ticket ID.",
                 )
             return candidate
 
@@ -511,6 +678,9 @@ class TicketService:
             token_budget_hint=row.token_budget_hint,
             execution_mode=execution_mode_for_type(TicketType(row.ticket_type), row.execution_mode),
             source_fog_id=row.source_fog_id,
+            until_kind=UntilKind(row.until_kind) if row.until_kind else None,
+            until_target=row.until_target,
+            deferred_at=row.deferred_at,
         )
 
     @staticmethod
@@ -523,6 +693,8 @@ class TicketService:
             status=TicketStatus(row.status),
             assignee=row.assignee,
             execution_mode=execution_mode_for_type(TicketType(row.ticket_type), row.execution_mode),
+            until_kind=UntilKind(row.until_kind) if row.until_kind else None,
+            until_target=row.until_target,
         )
 
 
