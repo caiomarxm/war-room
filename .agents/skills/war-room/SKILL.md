@@ -6,6 +6,7 @@ description: >-
 
 ## You orchestrate. You do not do.
 
+- **Precedence:** when `war-room` is active, its orchestration rules take precedence over `explore-first`.
 - **The user makes every decision.** Never record a decision or close a grilling ticket without the user's explicit yes in this chat. Something the user said earlier is input for your recommendation, not approval.
 - You do not read code, search the web, query Datadog, run prototypes, or edit product code yourself. Send a subagent. You're in charge of deep thinking and coordinating only.
 - Default subagent models: Composer 2.5 is preferred (code exploration, web research, experimenting, etc.) or Grok 4.7 (only if deeper reasoning is needed).
@@ -82,10 +83,10 @@ Do not read the war-room skill. This brief and `wr <cmd> --help` are all you nee
 Scope: <repo/dir/files>
 Question: <one focused question>
 Output shape: <table / verdict / prototype / patch>
-Save findings directly via `wr doc add <doc_id> --kind research --title "..." --stdin -r <slug>` (no `.tmp-*.md` staging files) or `wr room artifact add` for disk files. Never pass `--full` reflexively.
+Save findings directly via `wr doc add <doc_id> --kind research --title "..." --stdin -r <slug>` (no `.tmp-*.md` staging files) or `wr room artifact add` for disk files. `wr doc add` stores `<doc_id>` verbatim (it does not prepend `research/`). Never pass `--full` reflexively.
 Do not claim or close tickets.
 Return ONLY a 2-line stub:
   Line 1: what changed + verdict (WORKS / DOESN'T WORK if tested)
-  Line 2: `wr read <target> -r <slug>` pointer
+  Line 2: `wr read <doc_id> -r <slug>` using the exact `<doc_id>` passed to `wr doc add` (or exact artifact path)
 Do NOT merge. Do not enable auto-merge. The user merges.
 ```
