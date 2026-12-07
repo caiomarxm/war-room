@@ -155,6 +155,25 @@ class TicketRepository(BaseRepository[TicketRow]):
         session.expire_all()
         return self.get_by_public_id(session, public_id)
 
+    def fold_closed(self: TicketRepository, session: Session, *, phase: str) -> int:
+        """Fold every closed, unfolded ticket into `phase`; return how many were folded."""
+        result = session.execute(
+            text("UPDATE tickets SET folded_phase = :phase WHERE status = :closed AND folded_phase IS NULL"),
+            {"phase": phase, "closed": TicketStatus.CLOSED.value},
+        )
+        session.flush()
+        session.expire_all()
+        return int(result.rowcount or 0)
+
+    def count_closed_by_fold(self: TicketRepository, session: Session) -> dict[str | None, int]:
+        """Count closed tickets per `folded_phase` (None = closed in the current phase)."""
+        statement = (
+            select(TicketRow.folded_phase, func.count())
+            .where(TicketRow.status == TicketStatus.CLOSED.value)
+            .group_by(TicketRow.folded_phase)
+        )
+        return {phase: int(count) for phase, count in session.exec(statement).all()}
+
     def search_tickets(
         self: TicketRepository,
         session: Session,
@@ -163,17 +182,42 @@ class TicketRepository(BaseRepository[TicketRow]):
         limit: int = 5,
         include_history: bool = False,
     ) -> list[tuple[TicketRow, float]]:
-        """Nominate ticket IDs via exact `public_id` boost + `tickets_fts` BM25 and hydrate live rows."""
+        """Return ranked live tickets plus unfolded closed ones (every ticket with `include_history`)."""
+        ranks = self._match_ranks(session, raw_query, nominee_limit=limit * 5)
+        if not ranks:
+            return []
+
+        live_rows = list(session.exec(select(TicketRow).where(TicketRow.public_id.in_(list(ranks.keys())))).all())
+        hydrated = [(row, ranks[row.public_id]) for row in live_rows if include_history or _visible_by_default(row)]
+        hydrated.sort(key=lambda item: (item[1], item[0].public_id))
+        return hydrated[:limit]
+
+    def count_folded_matches(self: TicketRepository, session: Session, *, raw_query: str) -> dict[str, int]:
+        """Count folded closed tickets matching `raw_query`, per folded phase."""
+        ranks = self._match_ranks(session, raw_query, nominee_limit=_FOLDED_NOMINEE_LIMIT)
+        if not ranks:
+            return {}
+        statement = select(TicketRow).where(
+            TicketRow.public_id.in_(list(ranks.keys())),
+            TicketRow.status == TicketStatus.CLOSED.value,
+            TicketRow.folded_phase.is_not(None),
+        )
+        counts: dict[str, int] = {}
+        for row in session.exec(statement).all():
+            counts[row.folded_phase or ""] = counts.get(row.folded_phase or "", 0) + 1
+        return counts
+
+    def _match_ranks(
+        self: TicketRepository, session: Session, raw_query: str, *, nominee_limit: int
+    ) -> dict[str, float]:
+        """Nominate ticket IDs via exact `public_id` boost + `tickets_fts` BM25."""
         cleaned = raw_query.strip()
         if not cleaned:
-            return []
+            return {}
 
         ranks: dict[str, float] = {}
         for token in cleaned.split():
-            tok = token.strip()
-            if not tok:
-                continue
-            exact = self.get_by_public_id(session, tok)
+            exact = self.get_by_public_id(session, token.strip())
             if exact is not None:
                 ranks[exact.public_id] = -5000.0
 
@@ -189,7 +233,7 @@ class TicketRepository(BaseRepository[TicketRow]):
                         ORDER BY rank
                         LIMIT :limit
                         """),
-                        {"match_expr": match_expr, "limit": limit * 5},
+                        {"match_expr": match_expr, "limit": nominee_limit},
                     )
                     .mappings()
                     .all()
@@ -201,20 +245,18 @@ class TicketRepository(BaseRepository[TicketRow]):
                         ranks[pub] = rank
             except OperationalError:
                 pass
+        return ranks
 
-        if not ranks:
-            return []
 
-        live_rows = list(session.exec(select(TicketRow).where(TicketRow.public_id.in_(list(ranks.keys())))).all())
-        allowed_live = {TicketStatus.OPEN.value, TicketStatus.IN_PROGRESS.value, TicketStatus.DEFERRED.value}
-        hydrated: list[tuple[TicketRow, float]] = []
-        for row in live_rows:
-            if not include_history and row.status not in allowed_live:
-                continue
-            hydrated.append((row, ranks[row.public_id]))
+_FOLDED_NOMINEE_LIMIT = 1000
+_LIVE_STATUSES = frozenset({TicketStatus.OPEN.value, TicketStatus.IN_PROGRESS.value, TicketStatus.DEFERRED.value})
 
-        hydrated.sort(key=lambda item: (item[1], item[0].public_id))
-        return hydrated[:limit]
+
+def _visible_by_default(row: TicketRow) -> bool:
+    """Live tickets and tickets closed in the current phase show in default search."""
+    if row.status in _LIVE_STATUSES:
+        return True
+    return row.status == TicketStatus.CLOSED.value and row.folded_phase is None
 
 
 ticket_repository = TicketRepository()

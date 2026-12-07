@@ -77,6 +77,10 @@ def run_pending_migrations(engine: Engine) -> None:
         _migrate_to_v3(engine, session)
         session.commit()
 
+    with Session(engine) as session:
+        _migrate_to_v4(engine, session)
+        session.commit()
+
     ensure_fts5_and_triggers(engine)
     rebuild_all_fts5(engine)
 
@@ -192,6 +196,38 @@ def _migrate_to_v3(engine: Engine, session: Session) -> None:
     _migrate_room_phases(session, now=now)
     _migrate_decision_topics(session, now=now)
     _migrate_room_notes_to_rules(session, now=now)
+
+
+def _migrate_to_v4(engine: Engine, session: Session) -> None:
+    """Add `folded_phase` to tickets and fog, then fold items closed before the current phase began."""
+    for table in ("tickets", "fog_items"):
+        if "folded_phase" not in _table_columns(engine, table):
+            session.execute(text(f"ALTER TABLE {table} ADD COLUMN folded_phase TEXT"))
+
+    first_phase = session.execute(text("SELECT slug FROM room_phases ORDER BY ord ASC LIMIT 1")).scalar()
+    current_start = session.execute(text("SELECT MAX(set_at) FROM phase_history")).scalar()
+    if current_start is None:
+        return
+    # Phase an item was closed in: the last transition at or before its close time (else the first phase).
+    phase_at = """COALESCE(
+        (SELECT ph.phase FROM phase_history ph WHERE ph.set_at <= {ts} ORDER BY ph.set_at DESC, ph.id DESC LIMIT 1),
+        :first_phase)"""
+    session.execute(
+        text(f"""
+            UPDATE tickets SET folded_phase = {phase_at.format(ts="tickets.closed_at")}
+            WHERE status = 'closed' AND folded_phase IS NULL
+              AND (closed_at IS NULL OR closed_at < :current_start)
+            """),
+        {"first_phase": first_phase or "earlier", "current_start": current_start},
+    )
+    session.execute(
+        text(f"""
+            UPDATE fog_items SET folded_phase = {phase_at.format(ts="fog_items.resolved_at")}
+            WHERE status = 'resolved' AND folded_phase IS NULL
+              AND (resolved_at IS NULL OR resolved_at < :current_start)
+            """),
+        {"first_phase": first_phase or "earlier", "current_start": current_start},
+    )
 
 
 def _migrate_room_phases(session: Session, *, now: str) -> None:

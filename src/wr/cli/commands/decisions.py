@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from typing import TypeVar
 
 from wr.cli.context import (
     ActionableArgumentParser,
@@ -10,6 +11,7 @@ from wr.cli.context import (
     emit_command_output,
     run_with_room_session,
 )
+from wr.commons.formatting import more_footer
 from wr.commons.types import DecisionStatus
 from wr.modules.decisions.public import (
     Decision,
@@ -25,6 +27,7 @@ from wr.modules.decisions.public import (
 
 _MAX_DECISION_LIST_TEXT = 25
 _MAX_GRILL_TEXT_CHARS = 2000
+T = TypeVar("T")
 
 
 def register_decision_commands(
@@ -236,12 +239,13 @@ def handle_grill(args: argparse.Namespace) -> int:
     )
     room_flag = f" -r {args.room}" if getattr(args, "room", None) else ""
     ticket_arg = f" {args.ticket_id}" if args.ticket_id else ""
+    full_cmd = f"wr grill{ticket_arg}{room_flag} --full"
     return emit_command_output(
         args,
         pack,
-        human_text=_format_grill_human(pack, full=include_full),
+        human_text=_format_grill_human(pack, full=include_full, full_cmd=full_cmd),
         command_key="grill",
-        next_cmd=f"wr grill{ticket_arg}{room_flag} --full",
+        next_cmd=full_cmd,
     )
 
 
@@ -267,7 +271,7 @@ def _format_decision_list_human(result: DecisionListResult, *, full: bool = Fals
         lines.append(f"{dec.id}{topic_part}{status_tag}: {dec.summary}")
     if not full and len(result.decisions) > len(shown):
         remaining = len(result.decisions) - len(shown)
-        lines.append(f"... (+{remaining} more — pass --full or --topic/--recent)")
+        lines.append(more_footer(remaining, "wr decision list --full"))
     return "\n".join(lines)
 
 
@@ -299,9 +303,18 @@ def _format_supersede_human(result: DecisionSupersedeResult) -> str:
     return f"Superseded {result.superseded_id} -> {result.replaced_by_id}: {result.replacement_summary}"
 
 
-def _format_grill_human(pack: GrillPack, *, full: bool = False) -> str:
-    """Format `wr grill` context pack with grilling rules, conflict/supersession info, and ~2,000-char cap."""
+def _format_grill_human(pack: GrillPack, *, full: bool = False, full_cmd: str = "wr grill --full") -> str:
+    """Format `wr grill` with grilling rules and conflicts; cuts whole lines to ~2,000 chars and says so."""
     lines: list[str] = []
+    hidden = 0
+
+    def take(items: list[T], limit: int) -> list[T]:
+        nonlocal hidden
+        if full or len(items) <= limit:
+            return items
+        hidden += len(items) - limit
+        return items[:limit]
+
     if pack.target_ticket:
         lines.append(f"Target ticket: {pack.target_ticket.public_id} — {pack.target_ticket.title}")
         if pack.target_ticket.question:
@@ -317,41 +330,33 @@ def _format_grill_human(pack: GrillPack, *, full: bool = False) -> str:
             lines.append(f"  - {rule.id}: {rule.text}")
 
     if pack.linked_decisions:
-        shown_decs = pack.linked_decisions if full else pack.linked_decisions[:6]
         lines.append(f"Linked decisions ({len(pack.linked_decisions)}):")
-        for dec in shown_decs:
+        for dec in take(pack.linked_decisions, 6):
             topic_part = f" [{dec.topic}]" if dec.topic else ""
             sup_part = f" [SUPERSEDED by {dec.superseded_by}]" if dec.superseded_by else ""
             detail_clean = " ".join(dec.detail.split())
-            if detail_clean:
-                detail_text = detail_clean if full or len(detail_clean) <= 160 else f"{detail_clean[:160]}..."
-                lines.append(f"  {dec.id}{topic_part}{sup_part}: {dec.summary} — {detail_text}")
-            else:
-                lines.append(f"  {dec.id}{topic_part}{sup_part}: {dec.summary}")
+            detail_part = f" — {detail_clean}" if detail_clean else ""
+            lines.append(f"  {dec.id}{topic_part}{sup_part}: {dec.summary}{detail_part}")
             for conflict in dec.conflicts:
                 lines.append(f"    [CONFLICTS with {conflict.id}]: {conflict.summary}")
     elif pack.active_decisions:
-        top_decs = pack.active_decisions if full else pack.active_decisions[:3]
         lines.append("Relevant decisions:")
-        for stub in top_decs:
+        for stub in take(pack.active_decisions, 3):
             topic_part = f" [{stub.topic}]" if stub.topic else ""
-            summary = stub.summary if full or len(stub.summary) <= 160 else f"{stub.summary[:160]}..."
-            lines.append(f"  {stub.id}{topic_part}: {summary}")
+            lines.append(f"  {stub.id}{topic_part}: {stub.summary}")
 
     if pack.linked_sections:
-        shown_secs = pack.linked_sections if full else pack.linked_sections[:6]
         lines.append(f"Linked sections ({len(pack.linked_sections)}):")
-        for sec in shown_secs:
-            gist = sec.gist if full or len(sec.gist) <= 120 else f"{sec.gist[:120]}..."
-            lines.append(f"  {sec.doc_id} #{sec.ord} (~{sec.token_est} tok) | {sec.heading} — {gist}")
+        for sec in take(pack.linked_sections, 6):
+            lines.append(f"  {sec.doc_id} #{sec.ord} (~{sec.token_est} tok) | {sec.heading} — {sec.gist}")
 
-    shown_hits = pack.search_hits if full else pack.search_hits[:5]
-    for hit in shown_hits:
-        gist = hit.gist if full or len(hit.gist) <= 120 else f"{hit.gist[:120]}..."
-        lines.append(f"  hit: {hit.id} | {hit.heading} (~{hit.token_est} tok) — {gist}")
+    for hit in take(pack.search_hits, 5):
+        lines.append(f"  hit: {hit.id} | {hit.heading} (~{hit.token_est} tok) — {hit.gist}")
 
-    rendered = "\n".join(lines)
-    if not full and len(rendered) > _MAX_GRILL_TEXT_CHARS:
-        footer = "\n... (truncated — pass --full for complete pack)"
-        return rendered[: _MAX_GRILL_TEXT_CHARS - len(footer)].rstrip() + footer
-    return rendered
+    if not full:
+        while len(lines) > 1 and len("\n".join(lines)) > _MAX_GRILL_TEXT_CHARS:
+            lines.pop()
+            hidden += 1
+    if hidden:
+        lines.append(more_footer(hidden, full_cmd))
+    return "\n".join(lines)

@@ -44,6 +44,7 @@ class TicketRow(SQLModel, table=True):
     until_kind: str | None = Field(default=None, nullable=True)
     until_target: str | None = Field(default=None, nullable=True)
     deferred_at: str | None = Field(default=None, nullable=True)
+    folded_phase: str | None = Field(default=None, nullable=True)
 
 
 class TicketEdgeRow(SQLModel, table=True):

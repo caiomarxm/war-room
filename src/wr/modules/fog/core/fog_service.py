@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlmodel import Session
 
 from wr.commons.errors import ConflictError, NotFoundError, ValidationError
+from wr.commons.similarity import reject_near_duplicate
 from wr.commons.types import (
     FogResolutionKind,
     FogStatus,
@@ -39,13 +40,19 @@ class FogService:
         text: str,
         until: str | None = None,
         new_phase: bool = False,
+        force: bool = False,
     ) -> FogCreateResult:
-        """Add an open (or deferred via `--until`) fog item with the next F# id."""
+        """Add an open (or deferred via `--until`) fog item; refuse near-duplicates unless `force`."""
         clean_text = text.strip()
         if not clean_text:
             raise ValidationError(
                 "Fog text cannot be empty.",
                 hint='Example: `wr fog add -r alpha "Which hook fires first?"`.',
+            )
+        if not force:
+            unresolved = [*fog_repository.list_open(session), *fog_repository.list_deferred(session)]
+            reject_near_duplicate(
+                clean_text, [(row.id, row.text) for row in unresolved], noun="fog item", show_cmd="wr fog show"
             )
 
         until_kind: UntilKind | None = None
@@ -255,6 +262,18 @@ class FogService:
             resolution_detail=saved.resolution_detail,
             ticket_public_ids=linked_tickets,
         )
+
+    def fold_resolved(self: FogService, session: Session, *, phase: str) -> int:
+        """Fold resolved fog not yet folded into `phase` (called when the phase changes)."""
+        return fog_repository.fold_resolved(session, phase=phase)
+
+    def count_resolved_by_fold(self: FogService, session: Session) -> dict[str | None, int]:
+        """Resolved fog counts per folded phase; key None = resolved in the current phase."""
+        return fog_repository.count_resolved_by_fold(session)
+
+    def count_folded_matches(self: FogService, session: Session, *, query: str) -> dict[str, int]:
+        """Folded resolved fog matching `query`, counted per phase."""
+        return fog_repository.count_folded_matches(session, raw_query=query)
 
     def search_fog(
         self: FogService,

@@ -13,6 +13,7 @@ from wr.cli.context import (
     run_with_room_session,
 )
 from wr.commons.errors import NotFoundError, ValidationError
+from wr.commons.formatting import more_footer
 from wr.commons.types import DecisionStatus, DocKind, SearchEntityKind
 from wr.modules.decisions.public import DecisionReadResult
 from wr.modules.docs.public import (
@@ -203,7 +204,7 @@ def handle_search(args: argparse.Namespace) -> int:
     return emit_command_output(
         args,
         result,
-        human_text=_format_search_human(result),
+        human_text=_format_search_human(result, room_flag=room_flag, kind=args.kind),
         command_key="search",
         next_cmd=f'wr search "{args.query}"{room_flag} --full',
     )
@@ -286,7 +287,7 @@ def _format_doc_list_human(result: DocListResult, *, full: bool = False) -> str:
         lines.append(f"{doc.doc_id} [{tag}] (~{doc.token_est} tok, {doc.section_count} sec) — {doc.title}")
     if not full and len(result.docs) > len(shown):
         remaining = len(result.docs) - len(shown)
-        lines.append(f"... (+{remaining} more — pass --full or --kind)")
+        lines.append(more_footer(remaining, "wr doc list --full"))
     return "\n".join(lines)
 
 
@@ -315,11 +316,17 @@ def _format_search_hit_human(hit: SearchHit) -> str:
     return f"{hit.id} {tag_str} | {hit.heading} (~{hit.token_est} tok) — {hit.gist}"
 
 
-def _format_search_human(result: SearchResult) -> str:
-    """Format `wr search` hits one per line."""
-    if not result.hits:
-        return f'No matches for "{result.query}".'
-    return "\n".join(_format_search_hit_human(hit) for hit in result.hits)
+def _format_search_human(result: SearchResult, *, room_flag: str = "", kind: str | None = None) -> str:
+    """Format `wr search` hits one per line, then one line per folded phase and a footer for hidden hits."""
+    base_cmd = f'wr search "{result.query}"{room_flag}' + (f" --kind {kind}" if kind else "")
+    lines = [_format_search_hit_human(hit) for hit in result.hits]
+    for group in result.folded:
+        counts = [f"{group.tickets} closed tickets" if group.tickets else "", f"{group.fog} fog" if group.fog else ""]
+        lines.append(f"[folded] {group.phase}: {', '.join(c for c in counts if c)} (`{base_cmd} --history`)")
+    hidden = result.total_hits - len(result.hits)
+    if hidden > 0:
+        lines.append(more_footer(hidden, f"{base_cmd} --limit {result.total_hits}"))
+    return "\n".join(lines) if lines else f'No matches for "{result.query}".'
 
 
 def _format_read_result_human(result: ReadEntityResult | BatchReadResult) -> str:

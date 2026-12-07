@@ -145,6 +145,14 @@ class RankedSearchHit(BaseModel):
     rank: float = Field(description="Internal relevance score where lower values rank higher.")
 
 
+class FoldedMatches(BaseModel):
+    """Folded closed tickets / resolved fog matching a search, for one past phase."""
+
+    phase: str = Field(description="Phase the items were folded into.")
+    tickets: int = Field(default=0, description="Matching closed tickets.")
+    fog: int = Field(default=0, description="Matching resolved fog.")
+
+
 class SearchResult(BaseModel):
     """Ranked list of hits returned by `wr search`."""
 
@@ -152,6 +160,10 @@ class SearchResult(BaseModel):
     kind_filter: SearchResultKind | None = Field(default=None, description="Optional kind filter applied.")
     include_history: bool = Field(default=False, description="True when archived/closed/superseded hits are included.")
     hits: list[SearchHit] = Field(default_factory=list, description="Ordered search results.")
+    total_hits: int = Field(default=0, description="Matches before the limit was applied.")
+    folded: list[FoldedMatches] = Field(
+        default_factory=list, description="Matches folded away at a phase change; shown with --history."
+    )
 
 
 class LinkEntry(BaseModel):

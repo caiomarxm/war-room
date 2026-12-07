@@ -31,6 +31,7 @@ def register_fog_commands(
     p_add.add_argument("text", help="Fog question text.")
     p_add.add_argument("--until", default=None, help="Defer until an open ticket ID or registered phase slug.")
     p_add.add_argument("--new-phase", action="store_true", help="Register unknown phase slug for --until.")
+    p_add.add_argument("--force", action="store_true", help="Create even if a close match exists.")
     p_add.set_defaults(handler=handle_fog_add)
 
     p_list = fog_sub.add_parser("list", help="List fog items (open by default)", parents=[shared])
@@ -66,6 +67,7 @@ def handle_fog_add(args: argparse.Namespace) -> int:
             text=args.text,
             until=args.until,
             new_phase=bool(args.new_phase),
+            force=bool(args.force),
         ),
     )
     gate = f" [deferred: {result.until_target}]" if result.status == FogStatus.DEFERRED and result.until_target else ""

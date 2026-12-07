@@ -53,6 +53,9 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(wr_home: Path)
                     "ticket",
                     "add",
                     f"bulk-{idx:02d}",
+                    "--phase",
+                    "explore",
+                    "--force",
                     "-r",
                     "list-spec",
                     "--title",
@@ -67,7 +70,7 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(wr_home: Path)
 
     assert (
         invoke_wr(
-            ["ticket", "add", "gate", "-r", "list-spec", "--title", "Gate", "--type", "research"],
+            ["ticket", "add", "gate", "--phase", "explore", "-r", "list-spec", "--title", "Gate", "--type", "research"],
             wr_home=wr_home,
         ).exit_code
         == 0
@@ -78,6 +81,8 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(wr_home: Path)
                 "ticket",
                 "add",
                 "scoped",
+                "--phase",
+                "explore",
                 "-r",
                 "list-spec",
                 "--title",
@@ -97,6 +102,8 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(wr_home: Path)
                 "ticket",
                 "add",
                 "task-hitl",
+                "--phase",
+                "explore",
                 "-r",
                 "list-spec",
                 "--title",
@@ -112,7 +119,7 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(wr_home: Path)
     )
     invoke_wr(["ticket", "claim", "task-hitl", "-r", "list-spec", "--assignee", "caio"], wr_home=wr_home)
     invoke_wr(
-        ["ticket", "add", "old-done", "-r", "list-spec", "--title", "Done", "--type", "impl"],
+        ["ticket", "add", "old-done", "--phase", "explore", "-r", "list-spec", "--title", "Done", "--type", "impl"],
         wr_home=wr_home,
     )
     invoke_wr(["ticket", "close", "old-done", "-r", "list-spec", "--answer", "Shipped"], wr_home=wr_home)
@@ -122,7 +129,19 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(wr_home: Path)
     assert "old-done | impl" in res.stdout and "bulk-00" not in res.stdout
 
     invoke_wr(
-        ["ticket", "add", "archived-one", "-r", "list-spec", "--title", "Archived", "--type", "research"],
+        [
+            "ticket",
+            "add",
+            "archived-one",
+            "--phase",
+            "explore",
+            "-r",
+            "list-spec",
+            "--title",
+            "Archived",
+            "--type",
+            "research",
+        ],
         wr_home=wr_home,
     )
     invoke_wr(["ticket", "close", "archived-one", "-r", "list-spec", "--answer", "Done"], wr_home=wr_home)
@@ -174,7 +193,10 @@ def test_d18_ticket_list_status_all_archived_columns_and_json_cap(wr_home: Path)
 def test_d19_reopen_refuses_in_progress_via_cli(wr_home: Path) -> None:
     """D19: `wr ticket reopen` refuses in_progress tickets."""
     invoke_wr(["room", "init", "reopen-spec", "--destination", "Reopen"], wr_home=wr_home)
-    invoke_wr(["ticket", "add", "live", "-r", "reopen-spec", "--title", "Live", "--type", "impl"], wr_home=wr_home)
+    invoke_wr(
+        ["ticket", "add", "live", "--phase", "explore", "-r", "reopen-spec", "--title", "Live", "--type", "impl"],
+        wr_home=wr_home,
+    )
     invoke_wr(["ticket", "claim", "live", "-r", "reopen-spec", "--assignee", "agent-a"], wr_home=wr_home)
     res = invoke_wr(["ticket", "reopen", "live", "-r", "reopen-spec", "--reason", "Nope"], wr_home=wr_home)
     assert res.exit_code == 1 and "Only closed" in res.stderr
@@ -269,7 +291,10 @@ def test_d20_unclaim_note_claimed_at_and_no_reason(
 def test_d20_unclaim_succeeds_under_different_cli_user(wr_home: Path) -> None:
     """D20: unclaim clears assignee even when a different USER invokes the CLI (no ownership check)."""
     invoke_wr(["room", "init", "unclaim-spec", "--destination", "Unclaim"], wr_home=wr_home)
-    invoke_wr(["ticket", "add", "held", "-r", "unclaim-spec", "--title", "Held", "--type", "impl"], wr_home=wr_home)
+    invoke_wr(
+        ["ticket", "add", "held", "--phase", "explore", "-r", "unclaim-spec", "--title", "Held", "--type", "impl"],
+        wr_home=wr_home,
+    )
     invoke_wr(["ticket", "claim", "held", "-r", "unclaim-spec", "--assignee", "owner-a"], wr_home=wr_home)
 
     res = invoke_wr(["ticket", "unclaim", "held", "-r", "unclaim-spec"], wr_home=wr_home, extra_env={"USER": "owner-b"})

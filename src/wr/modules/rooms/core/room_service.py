@@ -6,6 +6,7 @@ import difflib
 import re
 import shutil
 from pathlib import Path
+from typing import TypeVar
 
 from sqlmodel import Session
 
@@ -14,7 +15,6 @@ from wr.commons.markdown import normalize_slug
 from wr.commons.types import (
     DocKind,
     EntityKind,
-    ExecutionMode,
     LinkType,
     RuleScope,
     SearchResultKind,
@@ -34,6 +34,7 @@ from wr.modules.artifacts.public import artifact_service
 from wr.modules.decisions.public import decision_service
 from wr.modules.docs.public import (
     DocWriteResult,
+    FoldedMatches,
     LinkEntry,
     LinksResult,
     RankedSearchHit,
@@ -48,6 +49,7 @@ from wr.modules.rooms.core.models import (
     DesignExportResult,
     DestinationEntry,
     InitRoomResult,
+    PhaseDone,
     PhaseHistoryResult,
     PhaseListResult,
     PhasePlanResult,
@@ -77,8 +79,11 @@ _MAX_RESUME_FRONTIER_BULLETS = 8
 _MAX_RESUME_OPEN_FOG = 8
 _MAX_RESUME_DECISIONS = 15
 _MAX_RESUME_PHASE_HISTORY = 3
+_MAX_RESUME_READY = 10
+_SEARCH_TOTAL_CAP = 200
 _MAX_LINKS_RETURNED = 30
 LinkKey = tuple[EntityKind, str, EntityKind, str, LinkType]
+T = TypeVar("T")
 
 
 class RoomService:
@@ -430,16 +435,34 @@ class RoomService:
                 )
             return UntilKind.TICKET, existing_ticket.public_id
 
-        norm_phase = normalize_slug(cleaned)
-        if not norm_phase:
+        if not normalize_slug(cleaned):
             raise ValidationError(
                 f"Invalid `--until` target '{raw_target}'.",
                 hint="Pass an open ticket ID or a valid phase slug.",
             )
+        closed_note = (
+            f" (Ticket '{cleaned}' is already {existing_ticket.status.value}.)" if existing_ticket is not None else ""
+        )
+        phase = self.resolve_phase(session, cleaned, new_phase=new_phase, unknown_note=closed_note)
+        return UntilKind.PHASE, phase
 
+    def resolve_phase(
+        self: RoomService,
+        session: Session,
+        raw_phase: str,
+        *,
+        new_phase: bool = False,
+        unknown_note: str = "",
+    ) -> str:
+        """Return a registered phase slug; register it when `new_phase`, else raise with close matches."""
+        norm_phase = normalize_slug(raw_phase)
+        if not norm_phase:
+            raise ValidationError(
+                f"Invalid phase '{raw_phase}'.",
+                hint="Use alphanumeric words separated by dashes (e.g. `design`, `phase-2`).",
+            )
         if room_repository.get_phase(session, norm_phase) is not None:
-            return UntilKind.PHASE, norm_phase
-
+            return norm_phase
         if new_phase:
             room_repository.save_phase(
                 session,
@@ -450,17 +473,14 @@ class RoomService:
                     created_at=utc_now_iso(),
                 ),
             )
-            return UntilKind.PHASE, norm_phase
+            return norm_phase
 
         registered = [row.slug for row in room_repository.list_phases(session)]
         closest = difflib.get_close_matches(norm_phase, registered, n=3, cutoff=0.4)
         suggestion = f" Did you mean '{closest[0]}'?" if closest else ""
         phases_str = ", ".join(registered) if registered else "(none)"
-        closed_note = (
-            f" (Ticket '{cleaned}' is already {existing_ticket.status.value}.)" if existing_ticket is not None else ""
-        )
         raise ValidationError(
-            f"Unknown deferral target '{cleaned}'.{closed_note}{suggestion} Registered phases: {phases_str}.",
+            f"Unknown phase '{norm_phase}'.{unknown_note}{suggestion} Registered phases: {phases_str}.",
             hint=f"Pass `--new-phase` to register '{norm_phase}', or run `wr phase plan {norm_phase}`.",
         )
 
@@ -505,6 +525,10 @@ class RoomService:
 
         room_row = self._require_room_row(session)
         now = utc_now_iso()
+        folded_tickets = folded_fog = 0
+        if room_row.phase != norm_phase:
+            folded_tickets = ticket_service.fold_closed(session, phase=room_row.phase)
+            folded_fog = fog_service.fold_resolved(session, phase=room_row.phase)
         room_row.phase = norm_phase
         if goal is not None:
             room_row.goal = goal.strip()
@@ -532,6 +556,8 @@ class RoomService:
             transition_id=int(transition.id or 0),
             woken_tickets=woken_tickets,
             woken_fog=woken_fog,
+            folded_tickets=folded_tickets,
+            folded_fog=folded_fog,
         )
 
     def thaw_target(self: RoomService, session: Session, *, target: str) -> PhaseThawResult:
@@ -580,60 +606,89 @@ class RoomService:
         )
 
     def build_resume_pack(self: RoomService, session: Session, *, full: bool = False) -> ResumePayload:
-        """Build the cold-start `wr resume` orientation pack with rules, total fog, and deferred rollup."""
+        """Build the `wr resume` pack: ready tickets as lines, other tickets as counts, history folded per phase."""
         room_row = self._require_room_row(session)
         active_stubs = ticket_service.list_active_ticket_stubs(session)
-        open_tickets = [stub for stub in active_stubs if stub.status == TicketStatus.OPEN]
-        in_progress_tickets = [stub for stub in active_stubs if stub.status == TicketStatus.IN_PROGRESS]
-        decision_limit = None if full else _MAX_RESUME_DECISIONS
-        history_limit = None if full else _MAX_RESUME_PHASE_HISTORY
-        active_decisions = decision_service.list_active_decision_stubs(session, limit=decision_limit)
-        active_decision_total = decision_service.count_active_decisions(session)
-        all_rules = rule_service.list_active_rules_for_scope(session, RuleScope.ALL)
-        history_rows = room_repository.list_recent_phase_history(session, limit=history_limit)
-        ready_result = ticket_service.find_unblocked_ready_tickets(session)
-        suggested_next = ready_result.tickets[0] if ready_result.tickets else None
-        ready_afk_count = sum(1 for item in ready_result.tickets if item.execution_mode == ExecutionMode.AFK)
-        ready_hitl_count = sum(1 for item in ready_result.tickets if item.execution_mode == ExecutionMode.HITL)
+        open_count = sum(1 for stub in active_stubs if stub.status == TicketStatus.OPEN)
+        in_progress_count = len(active_stubs) - open_count
+        ready = ticket_service.find_unblocked_ready_tickets(session).tickets
+        deferred_tickets = ticket_service.list_deferred_tickets(session)
 
         frontier_bullets = self._extract_frontier_bullets(room_row.frontier)
-
+        active_decisions = decision_service.list_active_decision_stubs(
+            session, limit=None if full else _MAX_RESUME_DECISIONS
+        )
+        active_decision_total = decision_service.count_active_decisions(session)
+        all_history = room_repository.list_recent_phase_history(session, limit=None)
         all_open_fog = fog_service.list_open_fog(session).items
-        total_open_fog = len(all_open_fog)
-        open_fog = all_open_fog if full else all_open_fog[:_MAX_RESUME_OPEN_FOG]
 
         deferred_by_target: dict[str, int] = {}
-        for item in ticket_service.list_deferred_tickets(session):
+        for item in [*deferred_tickets, *fog_service.list_deferred_fog(session)]:
             key = item.until_target or "unassigned"
             deferred_by_target[key] = deferred_by_target.get(key, 0) + 1
-        for item in fog_service.list_deferred_fog(session):
-            key = item.until_target or "unassigned"
-            deferred_by_target[key] = deferred_by_target.get(key, 0) + 1
-        deferred_total = sum(deferred_by_target.values())
 
-        out_count = out_service.count_out(session)
+        hidden: dict[str, int] = {}
 
-        return ResumePayload(
+        def cap(items: list[T], limit: int, key: str) -> list[T]:
+            if full or len(items) <= limit:
+                return items
+            hidden[key] = len(items) - limit
+            return items[:limit]
+
+        if not full and active_decision_total > len(active_decisions):
+            hidden["active_decisions"] = active_decision_total - len(active_decisions)
+        payload = ResumePayload(
             slug=room_row.slug,
             destination=room_row.destination,
             phase=room_row.phase,
             goal=room_row.goal,
-            frontier=frontier_bullets if full else frontier_bullets[:_MAX_RESUME_FRONTIER_BULLETS],
-            open_tickets=open_tickets,
-            in_progress_tickets=in_progress_tickets,
+            frontier=cap(frontier_bullets, _MAX_RESUME_FRONTIER_BULLETS, "frontier"),
+            frontier_total=len(frontier_bullets),
+            ready_tickets=cap(ready, _MAX_RESUME_READY, "ready_tickets"),
+            ready_total=len(ready),
+            in_progress_count=in_progress_count,
+            blocked_count=open_count - len(ready),
+            deferred_ticket_count=len(deferred_tickets),
             active_decisions=active_decisions,
             active_decision_total=active_decision_total,
-            rules=all_rules,
-            phase_history=[self._to_phase_transition(row) for row in history_rows],
-            suggested_next_ticket=suggested_next,
-            ready_afk_count=ready_afk_count,
-            ready_hitl_count=ready_hitl_count,
-            open_fog=open_fog,
-            total_open_fog_count=total_open_fog,
-            deferred_total_count=deferred_total,
+            rules=rule_service.list_active_rules_for_scope(session, RuleScope.ALL),
+            phase_history=[
+                self._to_phase_transition(row) for row in cap(all_history, _MAX_RESUME_PHASE_HISTORY, "phase_history")
+            ],
+            phase_history_total=len(all_history),
+            open_fog=cap(all_open_fog, _MAX_RESUME_OPEN_FOG, "open_fog"),
+            total_open_fog_count=len(all_open_fog),
+            deferred_total_count=sum(deferred_by_target.values()),
             deferred_by_target=deferred_by_target,
-            out_of_scope_count=out_count,
+            done_by_phase=self._done_by_phase(session, current_phase=room_row.phase),
+            out_of_scope_count=out_service.count_out(session),
         )
+        payload.hidden = hidden
+        payload.next_cmd = f"wr resume -r {room_row.slug} --full" if hidden else None
+        return payload
+
+    def _done_by_phase(self: RoomService, session: Session, *, current_phase: str) -> list[PhaseDone]:
+        """One entry per phase with closed tickets / resolved fog, in phase order; current phase last."""
+        ticket_counts = ticket_service.count_closed_by_fold(session)
+        fog_counts = fog_service.count_resolved_by_fold(session)
+        order = {row.slug: row.ord for row in room_repository.list_phases(session)}
+        folded = sorted(
+            {key for key in [*ticket_counts, *fog_counts] if key is not None},
+            key=lambda slug: (order.get(slug, -1), slug),
+        )
+        done = [
+            PhaseDone(phase=slug, tickets=ticket_counts.get(slug, 0), fog=fog_counts.get(slug, 0)) for slug in folded
+        ]
+        if ticket_counts.get(None) or fog_counts.get(None):
+            done.append(
+                PhaseDone(
+                    phase=current_phase,
+                    tickets=ticket_counts.get(None, 0),
+                    fog=fog_counts.get(None, 0),
+                    current=True,
+                )
+            )
+        return done
 
     def get_room(self: RoomService, session: Session) -> Room:
         """Return the current room metadata model."""
@@ -746,14 +801,40 @@ class RoomService:
             query=cleaned_query,
             kind_filter=kind_filter,
             include_history=history,
-            limit=limit,
+            limit=max(limit, _SEARCH_TOTAL_CAP),
         )
+        folded: list[FoldedMatches] = []
+        if not history:
+            folded = self._folded_matches(session, query=cleaned_query, kind_filter=kind_filter)
         return SearchResult(
             query=cleaned_query,
             kind_filter=kind_filter,
             include_history=history,
-            hits=[item.hit for item in ranked_hits],
+            hits=[item.hit for item in ranked_hits[:limit]],
+            total_hits=len(ranked_hits),
+            folded=folded,
         )
+
+    def _folded_matches(
+        self: RoomService,
+        session: Session,
+        *,
+        query: str,
+        kind_filter: SearchResultKind | None,
+    ) -> list[FoldedMatches]:
+        """Count folded tickets / fog matching `query`, one entry per phase in phase order."""
+        ticket_counts: dict[str, int] = {}
+        fog_counts: dict[str, int] = {}
+        if kind_filter in (None, SearchResultKind.TICKET):
+            ticket_counts = ticket_service.count_folded_matches(session, query=query)
+        if kind_filter in (None, SearchResultKind.FOG):
+            fog_counts = fog_service.count_folded_matches(session, query=query)
+        order = {row.slug: row.ord for row in room_repository.list_phases(session)}
+        phases = sorted({*ticket_counts, *fog_counts}, key=lambda slug: (order.get(slug, -1), slug))
+        return [
+            FoldedMatches(phase=slug, tickets=ticket_counts.get(slug, 0), fog=fog_counts.get(slug, 0))
+            for slug in phases
+        ]
 
     def read_entity(
         self: RoomService,

@@ -5,7 +5,9 @@ from __future__ import annotations
 from sqlmodel import Session
 
 from wr.commons.errors import ConflictError, NotFoundError, ValidationError
+from wr.commons.limits import MAX_TICKET_QUESTION_CHARS, enforce_max_length
 from wr.commons.markdown import allocate_unique_slug, compute_text_hash
+from wr.commons.similarity import reject_near_duplicate
 from wr.commons.ticket_modes import execution_mode_for_type, resolve_execution_mode
 from wr.commons.types import (
     TICKET_TYPE_PRIORITY,
@@ -49,10 +51,23 @@ class TicketService:
         session: Session,
         payload: TicketCreateInput,
     ) -> TicketCreateResult:
-        """Create an `open` (or `deferred` with `--until`) ticket, attach edges, and index text citations."""
+        """Create a ticket in a chosen phase (or deferred with `until`), attach edges, and index citations.
+
+        Requires exactly one of `phase` / `until`; refuses near-duplicate active tickets unless `force`.
+        """
         clean_title = payload.title.strip()
         if not clean_title:
             raise ValidationError("Ticket title cannot be empty.", hint='Pass `--title "Short task title"`.')
+        enforce_max_length(payload.question.strip(), limit=MAX_TICKET_QUESTION_CHARS, field="Ticket question")
+
+        until_kind, until_target = self._resolve_placement(session, payload)
+        if not payload.force:
+            active = ticket_repository.list_tickets_by_statuses(
+                session, [TicketStatus.OPEN, TicketStatus.IN_PROGRESS, TicketStatus.DEFERRED]
+            )
+            reject_near_duplicate(
+                clean_title, [(row.public_id, row.title) for row in active], noun="ticket", show_cmd="wr read"
+            )
 
         public_id = self._allocate_public_id(session, clean_title, explicit_id=payload.public_id)
         mode = resolve_execution_mode(payload.ticket_type, payload.execution_mode)
@@ -62,18 +77,6 @@ class TicketService:
             from wr.modules.fog.public import fog_service
 
             fog_service.get_fog(session, source_fog_id)
-
-        until_kind: UntilKind | None = None
-        until_target: str | None = None
-        if payload.until and payload.until.strip():
-            from wr.modules.rooms.public import room_service
-
-            until_kind, until_target = room_service.resolve_until_target(
-                session,
-                payload.until,
-                new_phase=payload.new_phase,
-                self_ticket_id=public_id,
-            )
 
         blocks_targets = [self._require_ticket_row(session, target_id) for target_id in payload.blocks]
         blocked_by_targets = [self._require_ticket_row(session, target_id) for target_id in payload.blocked_by]
@@ -145,6 +148,9 @@ class TicketService:
                 known_ticket_ids=self.list_all_ticket_public_ids(session),
             )
 
+        hint = None
+        if until_kind is None and not blocked_by_targets:
+            hint = f"Nothing blocks it. If it waits on a ticket: `wr ticket defer {created.public_id} --until <id>`."
         return TicketCreateResult(
             public_id=created.public_id,
             title=created.title,
@@ -153,7 +159,33 @@ class TicketService:
             edges_added=edges_added,
             until_kind=UntilKind(created.until_kind) if created.until_kind else None,
             until_target=created.until_target,
+            hint=hint,
         )
+
+    def _resolve_placement(
+        self: TicketService,
+        session: Session,
+        payload: TicketCreateInput,
+    ) -> tuple[UntilKind | None, str | None]:
+        """Turn `phase` / `until` into a deferral gate; the current phase means open now (no gate)."""
+        from wr.modules.rooms.public import room_service
+
+        has_phase = bool(payload.phase and payload.phase.strip())
+        has_until = bool(payload.until and payload.until.strip())
+        current = room_service.get_room(session).phase
+        if has_phase == has_until:
+            problem = "Pass --phase or --until, not both." if has_phase else "Pick where this ticket goes."
+            raise ValidationError(
+                problem,
+                hint=(
+                    f"--phase {current} to work on it now, --phase <later-phase>, or --until <ticket|phase>. "
+                    "Search for overlap first (`wr search`), and add --blocked-by <id> if it waits on another ticket."
+                ),
+            )
+        if has_phase:
+            phase = room_service.resolve_phase(session, payload.phase or "", new_phase=payload.new_phase)
+            return (None, None) if phase == current else (UntilKind.PHASE, phase)
+        return room_service.resolve_until_target(session, payload.until or "", new_phase=payload.new_phase)
 
     def defer_ticket(
         self: TicketService,
@@ -444,6 +476,7 @@ class TicketService:
         row.assignee = None
         row.claimed_at = None
         row.closed_at = None
+        row.folded_phase = None
         if clean_reason:
             row.answer = self._append_ticket_lifecycle_note(row.answer, label="Reopened", reason=clean_reason)
         saved = ticket_repository.save_row(session, row)
@@ -523,6 +556,18 @@ class TicketService:
             )
             for row, rank in matches
         ]
+
+    def fold_closed(self: TicketService, session: Session, *, phase: str) -> int:
+        """Fold closed tickets not yet folded into `phase` (called when the phase changes)."""
+        return ticket_repository.fold_closed(session, phase=phase)
+
+    def count_closed_by_fold(self: TicketService, session: Session) -> dict[str | None, int]:
+        """Closed ticket counts per folded phase; key None = closed in the current phase."""
+        return ticket_repository.count_closed_by_fold(session)
+
+    def count_folded_matches(self: TicketService, session: Session, *, query: str) -> dict[str, int]:
+        """Folded closed tickets matching `query`, counted per phase."""
+        return ticket_repository.count_folded_matches(session, raw_query=query)
 
     def get_ticket_by_public_id(self: TicketService, session: Session, public_id: str) -> Ticket | None:
         """Return a ticket domain model by `public_id`, or None when absent."""

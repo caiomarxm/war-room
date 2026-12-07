@@ -68,7 +68,9 @@ class TicketCreateInput(BaseModel):
     execution_mode: ExecutionMode | None = Field(default=None, description="Required for task tickets.")
     source_fog_id: str | None = Field(default=None, description="Optional fog id (`--from-fog`).")
     until: str | None = Field(default=None, description="Optional deferral gate (ticket public_id or phase slug).")
-    new_phase: bool = Field(default=False, description="Allow auto-registering an unknown phase slug for `--until`.")
+    phase: str | None = Field(default=None, description="Phase the ticket belongs to; a non-current phase defers it.")
+    new_phase: bool = Field(default=False, description="Allow auto-registering an unknown phase slug.")
+    force: bool = Field(default=False, description="Create even when a near-duplicate active ticket exists.")
 
 
 class TicketCreateResult(BaseModel):
@@ -81,6 +83,7 @@ class TicketCreateResult(BaseModel):
     edges_added: int = Field(default=0, description="Number of dependency edges created.")
     until_kind: UntilKind | None = Field(default=None, description="Deferral gate kind when deferred.")
     until_target: str | None = Field(default=None, description="Deferral gate target when deferred.")
+    hint: str | None = Field(default=None, description="Follow-up suggestion, e.g. how to gate an unblocked ticket.")
 
 
 class TicketDeferResult(BaseModel):

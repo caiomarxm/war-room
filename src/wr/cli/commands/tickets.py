@@ -41,7 +41,12 @@ def register_ticket_commands(
     )
     ticket_sub = p_ticket.add_subparsers(dest="ticket_cmd", metavar="<action>", required=True)
 
-    p_add = ticket_sub.add_parser("add", help="Create an open or deferred ticket", parents=[shared])
+    p_add = ticket_sub.add_parser(
+        "add",
+        help="Create a ticket in a phase (or deferred with --until)",
+        parents=[shared],
+        description="Create a ticket. Needs --phase or --until. Search for overlap first; wire --blocked-by now.",
+    )
     p_add.add_argument("public_id", help="Readable unique ticket ID (e.g. impl-01, probe).")
     p_add.add_argument(
         "--type",
@@ -62,8 +67,10 @@ def register_ticket_commands(
     p_add.add_argument("--blocked-by", action="append", default=[], help="Ticket IDs blocking this ticket.")
     p_add.add_argument("--discovered-from", default=None, help="Parent ticket ID that spawned this ticket.")
     p_add.add_argument("--from-fog", dest="from_fog", default=None, help="Originating fog ID (F#).")
+    p_add.add_argument("--phase", default=None, help="Phase it belongs to: current = open now, later = deferred.")
     p_add.add_argument("--until", default=None, help="Defer until an open ticket ID or registered phase slug.")
-    p_add.add_argument("--new-phase", action="store_true", help="Register unknown phase slug for --until.")
+    p_add.add_argument("--new-phase", action="store_true", help="Register an unknown phase slug.")
+    p_add.add_argument("--force", action="store_true", help="Create even if a close match exists.")
     p_add.set_defaults(handler=handle_ticket_add)
 
     p_claim = ticket_sub.add_parser(
@@ -142,7 +149,9 @@ def handle_ticket_add(args: argparse.Namespace) -> int:
         execution_mode=ExecutionMode(args.mode) if args.mode else None,
         source_fog_id=args.from_fog,
         until=args.until,
+        phase=args.phase,
         new_phase=bool(args.new_phase),
+        force=bool(args.force),
     )
     result = run_with_room_session(args, lambda session, _t, _s: ticket_service.add_ticket(session, payload))
     return emit_command_output(
@@ -346,7 +355,8 @@ def _format_ticket_create_human(result: TicketCreateResult) -> str:
     gate = (
         f" until {result.until_kind.value}:{result.until_target}" if result.until_kind and result.until_target else ""
     )
-    return f"Added ticket {result.public_id} [{result.ticket_type.value}] ({result.status.value}{gate}): {result.title}"
+    line = f"Added ticket {result.public_id} [{result.ticket_type.value}] ({result.status.value}{gate}): {result.title}"
+    return f"{line}\n{result.hint}" if result.hint else line
 
 
 def _format_ticket_defer_human(result: TicketDeferResult) -> str:

@@ -15,6 +15,7 @@ from wr.cli.context import (
     run_with_room_session,
     use_json_output,
 )
+from wr.commons.formatting import more_footer
 from wr.modules.rooms.public import (
     BackupResult,
     CleanseReport,
@@ -34,6 +35,8 @@ from wr.settings import WarRoomSettings
 
 _MAX_RESUME_RULES_TEXT = 6
 _MAX_RESUME_FOG_TEXT = 4
+_MAX_RESUME_FRONTIER_TEXT = 4
+_MAX_RESUME_DECISIONS_TEXT = 5
 
 
 def register_room_commands(
@@ -409,79 +412,69 @@ def _format_list_human(result: RoomListResult) -> str:
 
 
 def _format_resume_human(payload: ResumePayload, *, full: bool = False) -> str:
-    """Format `wr resume` as a tight cold-start brief."""
-    lines = [f"Room: {payload.slug} | phase={payload.phase} | goal={payload.goal or '-'}"]
+    """Format `wr resume`: ready tickets one per line, other tickets as counts, every cut with a footer."""
+    slug = payload.slug
+    lines = [f"Room: {slug} | phase={payload.phase} | goal={payload.goal or '-'}"]
     if payload.destination:
         lines.append(f"Destination: {payload.destination}")
     if payload.frontier:
-        frontier_items = payload.frontier if full else payload.frontier[:4]
-        lines.append("Frontier: " + "; ".join(frontier_items))
+        shown = payload.frontier if full else payload.frontier[:_MAX_RESUME_FRONTIER_TEXT]
+        lines.append("Frontier: " + "; ".join(shown))
+        _append_footer(lines, payload.frontier_total - len(shown), f"wr resume -r {slug} --full")
 
-    type_counts: dict[str, int] = {}
-    for stub in payload.open_tickets:
+    lines.append(
+        f"Tickets: {payload.ready_total} ready, {payload.in_progress_count} in progress, "
+        f"{payload.blocked_count} blocked, {payload.deferred_ticket_count} deferred"
+    )
+    for stub in payload.ready_tickets:
         mode = stub.execution_mode.value if stub.execution_mode else "-"
-        label = f"{stub.ticket_type.value}/{mode}"
-        type_counts[label] = type_counts.get(label, 0) + 1
-    breakdown = ", ".join(f"{count} {label}" for label, count in type_counts.items())
-    open_summary = f"{len(payload.open_tickets)} open" + (f" ({breakdown})" if breakdown else "")
-    ready_summary = f" | ready: {payload.ready_afk_count} afk, {payload.ready_hitl_count} hitl"
-    lines.append(f"Tickets: {open_summary}, {len(payload.in_progress_tickets)} in_progress{ready_summary}")
-
-    if full and (payload.in_progress_tickets or payload.open_tickets):
-        for stub in [*payload.in_progress_tickets, *payload.open_tickets]:
-            mode = stub.execution_mode.value if stub.execution_mode else "-"
-            assignee = f" @{stub.assignee}" if stub.assignee else ""
-            lines.append(
-                f"  - {stub.public_id} [{stub.ticket_type.value}/{mode}/{stub.status.value}]{assignee} {stub.title}"
-            )
-
-    if payload.suggested_next_ticket:
-        nxt = payload.suggested_next_ticket
-        mode = nxt.execution_mode.value if nxt.execution_mode else "-"
-        lines.append(f"Next ready: {nxt.public_id} [{nxt.ticket_type.value}/{mode}] {nxt.title}")
+        lines.append(f"  {stub.public_id} [{stub.ticket_type.value}/{mode}] {stub.title}")
+    _append_footer(lines, payload.ready_total - len(payload.ready_tickets), f"wr ready -r {slug}", indent="  ")
 
     if payload.active_decisions:
-        shown_decisions = payload.active_decisions if full else payload.active_decisions[:5]
-        total_decs = payload.active_decision_total or len(payload.active_decisions)
-        dec_parts = []
+        shown_decisions = payload.active_decisions if full else payload.active_decisions[:_MAX_RESUME_DECISIONS_TEXT]
+        lines.append(f"Decisions ({payload.active_decision_total}):")
         for dec in shown_decisions:
             topic_tag = f" [{dec.topic}]" if dec.topic else ""
-            dec_parts.append(f"{dec.id}{topic_tag}: {dec.summary}")
-        suffix = (
-            f" ... (+{total_decs - len(shown_decisions)} more)"
-            if not full and total_decs > len(shown_decisions)
-            else ""
-        )
-        lines.append(f"Decisions ({total_decs}): {', '.join(dec_parts)}{suffix}")
+            lines.append(f"  {dec.id}{topic_tag}: {dec.summary}")
+        hidden = payload.active_decision_total - len(shown_decisions)
+        _append_footer(lines, hidden, f"wr decision list -r {slug}", indent="  ")
 
     if payload.rules:
         shown_rules = payload.rules if full else payload.rules[:_MAX_RESUME_RULES_TEXT]
-        lines.append(f"Rules (all, {len(payload.rules)}):")
+        lines.append(f"Rules ({len(payload.rules)}):")
         for rule in shown_rules:
-            lines.append(f"  - {rule.id}: {rule.text}")
-        if not full and len(payload.rules) > _MAX_RESUME_RULES_TEXT:
-            lines.append(
-                f"  ... (+{len(payload.rules) - _MAX_RESUME_RULES_TEXT} more — `wr rule list -r {payload.slug}`)"
-            )
+            lines.append(f"  {rule.id}: {rule.text}")
+        _append_footer(lines, len(payload.rules) - len(shown_rules), f"wr rule list -r {slug}", indent="  ")
 
     if payload.total_open_fog_count > 0:
-        if full:
-            lines.append(f"Fog open ({len(payload.open_fog)} of {payload.total_open_fog_count}):")
-            for stub in payload.open_fog:
-                lines.append(f"  - {stub.id}: {stub.text}")
-        else:
-            shown_fog = payload.open_fog[:_MAX_RESUME_FOG_TEXT]
-            fog_line = "; ".join(f"{stub.id}: {stub.text[:60]}" for stub in shown_fog)
-            more = f" ... (`wr fog list -r {payload.slug}`)" if payload.total_open_fog_count > len(shown_fog) else ""
-            lines.append(f"Fog open ({len(shown_fog)} of {payload.total_open_fog_count}): {fog_line}{more}")
+        shown_fog = payload.open_fog if full else payload.open_fog[:_MAX_RESUME_FOG_TEXT]
+        lines.append(f"Fog open ({payload.total_open_fog_count}):")
+        for stub in shown_fog:
+            lines.append(f"  {stub.id}: {stub.text}")
+        hidden = payload.total_open_fog_count - len(shown_fog)
+        _append_footer(lines, hidden, f"wr fog list -r {slug}", indent="  ")
 
     if payload.deferred_total_count > 0:
         parts = ", ".join(f"{target}: {count}" for target, count in sorted(payload.deferred_by_target.items()))
         lines.append(f"Deferred: {payload.deferred_total_count} ({parts})")
 
+    if payload.done_by_phase:
+        lines.append("Done by phase (`wr search <query> --history` shows them):")
+        for done in payload.done_by_phase:
+            label = f"{done.phase} (now)" if done.current else done.phase
+            counts = [f"{done.tickets} tickets" if done.tickets else "", f"{done.fog} fog" if done.fog else ""]
+            lines.append(f"  {label}: {', '.join(part for part in counts if part)}")
+
     if payload.out_of_scope_count:
-        lines.append(f"Out of scope: {payload.out_of_scope_count} (`wr out list -r {payload.slug}`)")
+        lines.append(f"Out of scope: {payload.out_of_scope_count} (`wr out list -r {slug}`)")
     return "\n".join(lines)
+
+
+def _append_footer(lines: list[str], hidden: int, command: str, *, indent: str = "") -> None:
+    """Append a `more_footer` line when items were left out."""
+    if hidden > 0:
+        lines.append(indent + more_footer(hidden, command))
 
 
 def _format_phase_list_human(result: PhaseListResult) -> str:
@@ -510,10 +503,13 @@ def _format_phase_plan_human(result: PhasePlanResult) -> str:
 def _format_phase_set_human(result: PhaseSetResult) -> str:
     """Format `wr phase set` output including any auto-woken tickets and fog."""
     base = f"[{result.slug}] phase={result.phase} | goal={result.goal or '-'} | transition=#{result.transition_id}"
+    lines = [base]
     woken = [*result.woken_tickets, *result.woken_fog]
     if woken:
-        return f"{base}\nWoken: {', '.join(woken)}"
-    return base
+        lines.append(f"Woken: {', '.join(woken)}")
+    if result.folded_tickets or result.folded_fog:
+        lines.append(f"Folded into history: {result.folded_tickets} closed tickets, {result.folded_fog} resolved fog")
+    return "\n".join(lines)
 
 
 def _format_phase_thaw_human(result: PhaseThawResult) -> str:

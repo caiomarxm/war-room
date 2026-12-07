@@ -7,6 +7,7 @@ import difflib
 from sqlmodel import Session
 
 from wr.commons.errors import ConflictError, NotFoundError, ValidationError
+from wr.commons.limits import MAX_DECISION_SUMMARY_CHARS, enforce_max_length
 from wr.commons.markdown import extract_query_keywords, normalize_slug
 from wr.commons.types import (
     DecisionStatus,
@@ -189,6 +190,7 @@ class DecisionService:
                 "Decision summary cannot be empty.",
                 hint='Example: `wr decision add "Use SQLite WAL" --topic storage --new-topic`.',
             )
+        enforce_max_length(clean_summary, limit=MAX_DECISION_SUMMARY_CHARS, field="Decision summary")
 
         canonical_topic = self.resolve_topic(session, payload.topic, new_topic=payload.new_topic)
 

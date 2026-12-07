@@ -58,7 +58,7 @@ def _seed_heavy_room(wr_home: Path, room: str) -> None:
 
     # 12 open fog items
     for idx in range(12):
-        _ok(["fog", "add", f"Open fog question #{idx} about edge case {idx}", "-r", room])
+        _ok(["fog", "add", f"Open fog question #{idx} about edge case {idx}", "--force", "-r", room])
 
     # 10 open tickets (mix of afk/hitl, including a grilling ticket)
     for idx in range(1, 10):
@@ -67,12 +67,15 @@ def _seed_heavy_room(wr_home: Path, room: str) -> None:
                 "ticket",
                 "add",
                 f"{idx:02d}",
+                "--phase",
+                "explore",
                 "--type",
                 "research",
                 "--title",
                 f"Research task {idx:02d}",
                 "--question",
                 f"Question {idx:02d}",
+                "--force",
                 "-r",
                 room,
             ]
@@ -82,6 +85,8 @@ def _seed_heavy_room(wr_home: Path, room: str) -> None:
             "ticket",
             "add",
             "10",
+            "--phase",
+            "explore",
             "--type",
             "grilling",
             "--title",
@@ -104,7 +109,9 @@ def test_resume_stays_compact_even_on_heavy_room(wr_home: Path) -> None:
     compact_text = res.stdout
     assert len(compact_text) < 2500, f"resume output too large ({len(compact_text)} chars):\n{compact_text}"
     assert "Decisions (30):" in compact_text
-    assert "Fog open (4 of 12):" in compact_text
+    assert "Fog open (12):" in compact_text
+    assert "... 8 more hidden: `wr fog list -r heavy-room`" in compact_text
+    assert "... 25 more hidden: `wr decision list -r heavy-room`" in compact_text
     assert "[topic-" in compact_text
 
     # --full returns all 30 decisions and 12 fog items in JSON

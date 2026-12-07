@@ -13,7 +13,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from wr.commons.errors import StorageError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _FTS5_AND_TRIGGER_STATEMENTS: tuple[str, ...] = (
     """

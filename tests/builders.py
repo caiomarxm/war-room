@@ -26,8 +26,13 @@ def build_ticket(
     discovered_from: str | None = None,
     execution_mode: ExecutionMode | None = None,
     source_fog_id: str | None = None,
+    phase: str | None = None,
+    until: str | None = None,
+    force: bool = True,
 ) -> TicketCreateResult:
-    """Create and flush a real ticket via `ticket_service.add_ticket`."""
+    """Create and flush a real ticket via `ticket_service.add_ticket` (current phase unless `until` is given)."""
+    if phase is None and until is None:
+        phase = room_service.get_room(session).phase
     return ticket_service.add_ticket(
         session,
         TicketCreateInput(
@@ -40,6 +45,9 @@ def build_ticket(
             discovered_from=discovered_from,
             execution_mode=execution_mode,
             source_fog_id=source_fog_id,
+            phase=phase,
+            until=until,
+            force=force,
         ),
     )
 

@@ -78,7 +78,7 @@ def test_v1_chart_ticket_migrates_to_task_afk(tmp_path: Path) -> None:
     try:
         ensure_database_ready(engine)
         with Session(engine) as session:
-            assert meta_repository.get_value(session, "schema_version") == "3"
+            assert meta_repository.get_value(session, "schema_version") == "4"
             row = session.exec(select(TicketRow).where(TicketRow.public_id == "01")).one()
             assert row.ticket_type == "task"
             assert row.execution_mode == "afk"
@@ -104,6 +104,6 @@ def test_v1_migration_is_idempotent(tmp_path: Path) -> None:
         ensure_database_ready(engine)
         ensure_database_ready(engine)
         with Session(engine) as session:
-            assert meta_repository.get_value(session, "schema_version") == "3"
+            assert meta_repository.get_value(session, "schema_version") == "4"
     finally:
         engine.dispose()

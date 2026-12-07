@@ -68,6 +68,11 @@ _TRIMMABLE_STRING_KEYS: tuple[str, ...] = (
 )
 
 
+def more_footer(hidden: int, command: str) -> str:
+    """Footer for cut text output: how many items are hidden and the command that shows them."""
+    return f"... {hidden} more hidden: `{command}`"
+
+
 def get_command_token_cap(command_key: str) -> int:
     """Return the configured default token budget for a CLI command."""
     return COMMAND_TOKEN_CAPS.get(command_key, COMMAND_TOKEN_CAPS["default"])
@@ -83,8 +88,8 @@ def render_json_payload(
     """Serialize a Pydantic model or dictionary to JSON, enforcing the command token cap.
 
     When `full` is False and the serialized JSON exceeds `cap * 4` characters, list and long
-    string fields are trimmed until the output fits under the cap, setting `"truncated": true`
-    and `"next_cmd"` so callers know how to retrieve the full data.
+    string fields are trimmed until the output fits under the cap, setting `"truncated": true`,
+    `"hidden"` (items dropped per list) and `"next_cmd"` so callers know how to retrieve the full data.
     """
     raw_data = payload.model_dump(mode="json", exclude_none=True) if isinstance(payload, BaseModel) else dict(payload)
     if full:
@@ -111,7 +116,7 @@ def render_json_payload(
 
 _PROTECTED_STRING_KEYS: frozenset[str] = frozenset({"next_cmd", "slug", "public_id", "id"})
 _ESSENTIAL_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {"truncated", "next_cmd", "slug", "room", "id", "public_id", "doc_id", "artifact_id", "status"}
+    {"truncated", "hidden", "next_cmd", "slug", "room", "id", "public_id", "doc_id", "artifact_id", "status"}
 )
 
 
@@ -136,6 +141,7 @@ def _trim_payload_to_budget(data: dict[str, Any], *, max_chars: int, next_cmd: s
     """Iteratively shrink list items and verbose strings until compact JSON fits `max_chars`."""
     working = copy.deepcopy(data)
     working["truncated"] = True
+    working["hidden"] = dict(working.get("hidden") or {})
     working["next_cmd"] = next_cmd
 
     if _shorten_long_top_level_strings(working, max_chars=max_chars):
@@ -178,7 +184,14 @@ def _trim_longest_list_fields(working: dict[str, Any], *, max_chars: int) -> boo
         if best_key is None:
             return False
         working[best_key].pop()
+        _count_hidden(working, best_key, 1)
     return True
+
+
+def _count_hidden(working: dict[str, Any], key: str, count: int) -> None:
+    """Record `count` more items dropped from list field `key`."""
+    hidden = working["hidden"]
+    hidden[key] = hidden.get(key, 0) + count
 
 
 def _shorten_nested_strings(working: dict[str, Any], *, max_chars: int) -> bool:
@@ -197,7 +210,9 @@ def _drop_non_essential_keys(working: dict[str, Any], *, max_chars: int) -> None
             return
         if key in _ESSENTIAL_TOP_LEVEL_KEYS:
             continue
-        working.pop(key, None)
+        dropped = working.pop(key, None)
+        if isinstance(dropped, list) and dropped:
+            _count_hidden(working, key, len(dropped))
 
 
 def _truncate_strings_recursive(

@@ -80,6 +80,25 @@ class FogRepository(BaseRepository[FogItemRow]):
         statement = select(FogTicketLinkRow).where(FogTicketLinkRow.fog_id == fog_id)
         return list(session.exec(statement).all())
 
+    def fold_resolved(self: FogRepository, session: Session, *, phase: str) -> int:
+        """Fold every resolved, unfolded fog item into `phase`; return how many were folded."""
+        result = session.execute(
+            text("UPDATE fog_items SET folded_phase = :phase WHERE status = :resolved AND folded_phase IS NULL"),
+            {"phase": phase, "resolved": FogStatus.RESOLVED.value},
+        )
+        session.flush()
+        session.expire_all()
+        return int(result.rowcount or 0)
+
+    def count_resolved_by_fold(self: FogRepository, session: Session) -> dict[str | None, int]:
+        """Count resolved fog per `folded_phase` (None = resolved in the current phase)."""
+        statement = (
+            select(FogItemRow.folded_phase, func.count())
+            .where(FogItemRow.status == FogStatus.RESOLVED.value)
+            .group_by(FogItemRow.folded_phase)
+        )
+        return {phase: int(count) for phase, count in session.exec(statement).all()}
+
     def search_fog(
         self: FogRepository,
         session: Session,
@@ -88,10 +107,35 @@ class FogRepository(BaseRepository[FogItemRow]):
         limit: int = 5,
         include_history: bool = False,
     ) -> list[tuple[FogItemRow, float]]:
-        """Nominate fog IDs via exact F# boost + `fog_fts` BM25 and hydrate live rows."""
+        """Return ranked open/deferred fog plus unfolded resolved fog (all fog with `include_history`)."""
+        ranks = self._match_ranks(session, raw_query, nominee_limit=limit * 5)
+        if not ranks:
+            return []
+
+        live_rows = list(session.exec(select(FogItemRow).where(FogItemRow.id.in_(list(ranks.keys())))).all())
+        hydrated = [(row, ranks[row.id]) for row in live_rows if include_history or row.folded_phase is None]
+        hydrated.sort(key=lambda item: (item[1], item[0].id))
+        return hydrated[:limit]
+
+    def count_folded_matches(self: FogRepository, session: Session, *, raw_query: str) -> dict[str, int]:
+        """Count folded resolved fog matching `raw_query`, per folded phase."""
+        ranks = self._match_ranks(session, raw_query, nominee_limit=_FOLDED_NOMINEE_LIMIT)
+        if not ranks:
+            return {}
+        statement = select(FogItemRow).where(
+            FogItemRow.id.in_(list(ranks.keys())),
+            FogItemRow.folded_phase.is_not(None),
+        )
+        counts: dict[str, int] = {}
+        for row in session.exec(statement).all():
+            counts[row.folded_phase or ""] = counts.get(row.folded_phase or "", 0) + 1
+        return counts
+
+    def _match_ranks(self: FogRepository, session: Session, raw_query: str, *, nominee_limit: int) -> dict[str, float]:
+        """Nominate fog IDs via exact F# boost + `fog_fts` BM25."""
         cleaned = raw_query.strip()
         if not cleaned:
-            return []
+            return {}
 
         ranks: dict[str, float] = {}
         for token in _FOG_TOKEN_RE.findall(cleaned):
@@ -109,7 +153,7 @@ class FogRepository(BaseRepository[FogItemRow]):
                         ORDER BY rank
                         LIMIT :limit
                         """),
-                        {"match_expr": match_expr, "limit": limit * 5},
+                        {"match_expr": match_expr, "limit": nominee_limit},
                     )
                     .mappings()
                     .all()
@@ -121,20 +165,10 @@ class FogRepository(BaseRepository[FogItemRow]):
                         ranks[fog_id] = rank
             except OperationalError:
                 pass
+        return ranks
 
-        if not ranks:
-            return []
 
-        live_rows = list(session.exec(select(FogItemRow).where(FogItemRow.id.in_(list(ranks.keys())))).all())
-        allowed_live = {FogStatus.OPEN.value, FogStatus.DEFERRED.value}
-        hydrated: list[tuple[FogItemRow, float]] = []
-        for row in live_rows:
-            if not include_history and row.status not in allowed_live:
-                continue
-            hydrated.append((row, ranks[row.id]))
-
-        hydrated.sort(key=lambda item: (item[1], item[0].id))
-        return hydrated[:limit]
+_FOLDED_NOMINEE_LIMIT = 1000
 
 
 fog_repository = FogRepository()

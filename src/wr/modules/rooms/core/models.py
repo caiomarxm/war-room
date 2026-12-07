@@ -134,6 +134,8 @@ class PhaseSetResult(BaseModel):
     transition_id: int = Field(description="ID of the newly inserted phase_history row.")
     woken_tickets: list[str] = Field(default_factory=list, description="Deferred ticket IDs auto-woken by this phase.")
     woken_fog: list[str] = Field(default_factory=list, description="Deferred fog IDs auto-woken by this phase.")
+    folded_tickets: int = Field(default=0, description="Closed tickets folded into the phase that just ended.")
+    folded_fog: int = Field(default=0, description="Resolved fog folded into the phase that just ended.")
 
 
 class PhaseThawResult(BaseModel):
@@ -171,16 +173,31 @@ class RoomShowResult(BaseModel):
     rules: list[Rule] = Field(default_factory=list, description="Active room rules.")
 
 
+class PhaseDone(BaseModel):
+    """Closed tickets and resolved fog for one phase, shown as one line in `wr resume`."""
+
+    phase: str = Field(description="Phase slug.")
+    tickets: int = Field(default=0, description="Closed tickets.")
+    fog: int = Field(default=0, description="Resolved fog items.")
+    current: bool = Field(default=False, description="True for the current phase (not folded yet).")
+
+
 class ResumePayload(BaseModel):
-    """Cold-start orientation snapshot returned by `wr resume` (capped at 600 tokens)."""
+    """Cold-start orientation snapshot returned by `wr resume`."""
 
     slug: str = Field(description="Room slug.")
     destination: str = Field(default="", description="Room destination.")
     phase: str = Field(description="Current phase.")
     goal: str = Field(default="", description="Current phase goal.")
-    frontier: list[str] = Field(default_factory=list, description="Up to 8 concise frontier bullets.")
-    open_tickets: list[TicketStub] = Field(default_factory=list, description="Open ticket stubs.")
-    in_progress_tickets: list[TicketStub] = Field(default_factory=list, description="In-progress ticket stubs.")
+    frontier: list[str] = Field(default_factory=list, description="Frontier bullets (capped unless --full).")
+    frontier_total: int = Field(default=0, description="Total frontier bullets.")
+    ready_tickets: list[TicketStub] = Field(
+        default_factory=list, description="Unblocked open tickets in priority order (capped unless --full)."
+    )
+    ready_total: int = Field(default=0, description="Total ready tickets.")
+    in_progress_count: int = Field(default=0, description="Claimed tickets.")
+    blocked_count: int = Field(default=0, description="Open tickets waiting on a blocker.")
+    deferred_ticket_count: int = Field(default=0, description="Deferred tickets.")
     active_decisions: list[DecisionStub] = Field(
         default_factory=list,
         description="Active decision stubs (capped at 15 unless `wr resume --full`).",
@@ -191,12 +208,7 @@ class ResumePayload(BaseModel):
         default_factory=list,
         description="Recent phase transitions (capped at 3 unless `wr resume --full`).",
     )
-    suggested_next_ticket: TicketStub | None = Field(
-        default=None,
-        description="Highest-priority unblocked open ticket from `wr ready` logic.",
-    )
-    ready_afk_count: int = Field(default=0, description="Count of unblocked open AFK tickets ready to dispatch.")
-    ready_hitl_count: int = Field(default=0, description="Count of unblocked open HITL tickets awaiting user input.")
+    phase_history_total: int = Field(default=0, description="Total phase transitions.")
     open_fog: list[FogStub] = Field(default_factory=list, description="Open fog items (capped unless --full).")
     total_open_fog_count: int = Field(default=0, description="Total open fog items (never includes deferred).")
     deferred_total_count: int = Field(default=0, description="Total deferred tickets + deferred fog items.")
@@ -204,7 +216,12 @@ class ResumePayload(BaseModel):
         default_factory=dict,
         description="Counts of deferred tickets + fog grouped by gate target.",
     )
+    done_by_phase: list[PhaseDone] = Field(
+        default_factory=list, description="Closed tickets / resolved fog, one entry per phase."
+    )
     out_of_scope_count: int = Field(default=0, description="Count of out-of-scope entries.")
+    hidden: dict[str, int] = Field(default_factory=dict, description="Items left out per list field.")
+    next_cmd: str | None = Field(default=None, description="Command that shows hidden items.")
 
 
 class CleanseCandidate(BaseModel):

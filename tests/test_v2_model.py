@@ -228,7 +228,7 @@ def test_v2_to_v3_lossless_migration_and_idempotency(tmp_path: Path) -> None:
         # Second call must be completely idempotent (no duplicate rules/phases/topics)
         ensure_database_ready(engine)
         with Session(engine) as session:
-            assert meta_repository.get_value(session, "schema_version") == "3"
+            assert meta_repository.get_value(session, "schema_version") == "4"
     finally:
         engine.dispose()
 
@@ -303,7 +303,9 @@ def test_strict_decision_topics_merge_and_list_filters(tmp_path: Path) -> None:
     _text(root, ["decision", "add", "Cache queries", "--topic", "Caching", "--new-topic", "-r", room])
 
     # Ticket close --decide enforces strict topics too
-    _text(root, ["ticket", "add", "01", "--type", "research", "--title", "Check cache", "-r", room])
+    _text(
+        root, ["ticket", "add", "01", "--phase", "explore", "--type", "research", "--title", "Check cache", "-r", room]
+    )
     bad_close = _invoke(
         root,
         ["ticket", "close", "01", "--decide", "TTL 60s", "--topic", "cachng", "-r", room],
@@ -408,7 +410,10 @@ def test_strict_phases_deferred_gates_and_autowake(tmp_path: Path) -> None:
     assert "hardening" in bad_until.stderr
 
     # Active anchor ticket 01
-    _text(root, ["ticket", "add", "01", "--type", "research", "--title", "Anchor research", "-r", room])
+    _text(
+        root,
+        ["ticket", "add", "01", "--phase", "explore", "--type", "research", "--title", "Anchor research", "-r", room],
+    )
 
     # Defer ticket 02 & fog F1 until phase `hardening`
     _text(
@@ -422,7 +427,24 @@ def test_strict_phases_deferred_gates_and_autowake(tmp_path: Path) -> None:
     _text(root, ["fog", "add", "Revisit cache TTL after 01", "--until", "01", "-r", room])
 
     # Also test deferring an existing open ticket and fog with --new-phase
-    _text(root, ["ticket", "add", "04", "--type", "task", "--mode", "afk", "--title", "Release notes", "-r", room])
+    _text(
+        root,
+        [
+            "ticket",
+            "add",
+            "04",
+            "--phase",
+            "explore",
+            "--type",
+            "task",
+            "--mode",
+            "afk",
+            "--title",
+            "Release notes",
+            "-r",
+            room,
+        ],
+    )
     _text(root, ["ticket", "defer", "04", "--until", "launch", "--new-phase", "-r", room])
     _text(root, ["fog", "add", "Should we blog post?", "-r", room])
     _text(root, ["fog", "defer", "F3", "--until", "launch", "-r", room])
@@ -503,7 +525,9 @@ def test_scoped_rules_auto_injection_and_drop(tmp_path: Path) -> None:
     assert "Run black and ruff before finish" not in resume_text
 
     # `impl` rule auto-injects on `ticket claim` and `read <ticket>`
-    _text(root, ["ticket", "add", "01", "--type", "impl", "--title", "Build endpoint", "-r", room])
+    _text(
+        root, ["ticket", "add", "01", "--phase", "explore", "--type", "impl", "--title", "Build endpoint", "-r", room]
+    )
     claim_text = _text(root, ["ticket", "claim", "01", "--assignee", "dev", "-r", room])
     assert "Rules (impl):" in claim_text
     assert "Run black and ruff before finish" in claim_text
@@ -518,7 +542,7 @@ def test_scoped_rules_auto_injection_and_drop(tmp_path: Path) -> None:
     assert "Run black and ruff before finish" in read_ticket_text
 
     # `grilling` rule auto-injects on `wr grill`
-    _text(root, ["ticket", "add", "02", "--type", "grilling", "--title", "Pick auth", "-r", room])
+    _text(root, ["ticket", "add", "02", "--phase", "explore", "--type", "grilling", "--title", "Pick auth", "-r", room])
     grill_text = _text(root, ["grill", "02", "-r", room])
     assert "Rules (grilling):" in grill_text
     assert "Keep grilling options under 3" in grill_text
@@ -552,7 +576,22 @@ def test_unified_search_live_hydration_and_history_flag(tmp_path: Path) -> None:
         input_text=f"## Overview\nDoc mentions {token}.\n",
     )
     _text(root, ["decision", "add", f"Adopt {token} protocol", "--topic", "net", "--new-topic", "-r", room])
-    _text(root, ["ticket", "add", "01", "--type", "research", "--title", f"Investigate {token}", "-r", room])
+    _text(
+        root,
+        [
+            "ticket",
+            "add",
+            "01",
+            "--phase",
+            "explore",
+            "--type",
+            "research",
+            "--title",
+            f"Investigate {token}",
+            "-r",
+            room,
+        ],
+    )
     _text(
         root,
         ["ticket", "add", "02", "--type", "impl", "--title", f"Ship {token}", "--until", "later", "-r", room],
@@ -584,15 +623,23 @@ def test_unified_search_live_hydration_and_history_flag(tmp_path: Path) -> None:
     _text(root, ["ticket", "close", "01", "--answer", "Done", "-r", room])
     _text(root, ["fog", "resolve", "F1", "--drop", "Answered", "-r", room])
 
-    # Live hydration immediately hides archived/superseded/closed/resolved from default search
+    # Live hydration hides archived/superseded; closed/resolved stay visible until the phase changes (D10)
     live_hits = _json(root, ["search", token, "--limit", "10", "-r", room])["hits"]
     live_ids = {(h["kind"], h["id"]) for h in live_hits}
     assert ("doc", "research/z") not in live_ids
     assert ("decision", "D1") not in live_ids
-    assert ("ticket", "01") not in live_ids
-    assert ("fog", "F1") not in live_ids
+    assert ("ticket", "01") in live_ids
+    assert ("fog", "F1") in live_ids
     assert ("ticket", "02") in live_ids  # deferred stays searchable!
     assert ("out", "O1") in live_ids
+
+    # A phase change folds closed tickets and resolved fog out of default search
+    _text(root, ["phase", "set", "later", "-r", room])
+    folded = _json(root, ["search", token, "--limit", "10", "-r", room])
+    folded_ids = {(h["kind"], h["id"]) for h in folded["hits"]}
+    assert ("ticket", "01") not in folded_ids
+    assert ("fog", "F1") not in folded_ids
+    assert folded["folded"] == [{"phase": "explore", "tickets": 1, "fog": 1}]
 
     # `--history` brings them all back with clear status tags
     hist_text = _text(root, ["search", token, "--history", "--limit", "10", "-r", room])
@@ -775,7 +822,7 @@ def test_clean_break_13_verbs_room_rename_artifact_dedupe_and_doc_cap(tmp_path: 
             input_text=f"## Body\nNote {i}\n",
         )
     capped = _text(root, ["doc", "list", "-r", room])
-    assert "(+3 more — pass --full or --kind)" in capped
+    assert "... 3 more hidden: `wr doc list --full`" in capped
     full_list = _text(root, ["doc", "list", "--full", "-r", room])
     assert "(+3 more" not in full_list
     assert "notes/n-22" in full_list
