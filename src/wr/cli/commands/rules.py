@@ -1,4 +1,4 @@
-"""Thin CLI handlers for scoped room rules: `rule add|list|drop`."""
+"""Thin CLI handlers for scoped room rules: `rule add|list|drop|seed`."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ from wr.cli.context import (
     run_with_room_session,
 )
 from wr.commons.types import RuleScope
-from wr.modules.rules.public import Rule, RuleDropResult, RuleListResult, rule_service
+from wr.modules.rules.public import Rule, RuleDropResult, RuleListResult, RuleSeedResult, rule_service
 
 
 def register_rule_commands(
     subparsers: argparse._SubParsersAction[ActionableArgumentParser],
 ) -> None:
-    """Register `rule` (add, list, drop) subparsers."""
+    """Register `rule` (add, list, drop, seed) subparsers."""
     shared = build_shared_flags_parser(suppress_defaults=True)
     p_rule = subparsers.add_parser(
         "rule",
@@ -51,6 +51,13 @@ def register_rule_commands(
     p_drop = rule_sub.add_parser("drop", help="Drop a rule by ID (e.g. R1)", parents=[shared])
     p_drop.add_argument("rule_id", help="Rule ID to drop.")
     p_drop.set_defaults(handler=handle_rule_drop)
+
+    p_seed = rule_sub.add_parser(
+        "seed",
+        help="Add default rules the room lacks (never removes; dropped rules stay dropped)",
+        parents=[shared],
+    )
+    p_seed.set_defaults(handler=handle_rule_seed)
 
 
 def handle_rule_add(args: argparse.Namespace) -> int:
@@ -93,6 +100,25 @@ def handle_rule_drop(args: argparse.Namespace) -> int:
     )
 
 
+def handle_rule_seed(args: argparse.Namespace) -> int:
+    """Handle `wr rule seed`: add missing rules from the default rules file."""
+    result = run_with_room_session(
+        args,
+        lambda session, _t, settings: rule_service.seed_rules(
+            session,
+            rule_service.load_default_rules(settings.default_rules_path),
+            source=settings.default_rules_path,
+        ),
+    )
+    return emit_command_output(
+        args,
+        result,
+        human_text=_format_rule_seed(result),
+        command_key="default",
+        next_cmd=f"wr rule list -r {args.room}",
+    )
+
+
 def _format_rule_add(rule: Rule) -> str:
     """Format `wr rule add` confirmation."""
     return f"Added rule {rule.id} [{rule.scope.value}]: {rule.text}"
@@ -109,3 +135,10 @@ def _format_rule_drop(result: RuleDropResult) -> str:
     """Format `wr rule drop` confirmation."""
     suffix = " (already dropped)" if result.idempotent else ""
     return f"Dropped rule {result.id} [{result.scope.value}]{suffix}: {result.text}"
+
+
+def _format_rule_seed(result: RuleSeedResult) -> str:
+    """Format `wr rule seed`: one line per added rule, then the count already present."""
+    lines = [f"Added rule {rule.id} [{rule.scope.value}]: {rule.text}" for rule in result.added]
+    lines.append(f"{len(result.added)} added, {result.present_count} already present (from {result.source})")
+    return "\n".join(lines)

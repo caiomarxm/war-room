@@ -69,7 +69,7 @@ from wr.modules.rooms.core.models import (
 )
 from wr.modules.rooms.database.room_repository import room_repository
 from wr.modules.rooms.database.tables import PhaseHistoryRow, RoomPhaseRow, RoomRow
-from wr.modules.rules.public import rule_service
+from wr.modules.rules.public import DefaultRule, rule_service
 from wr.modules.tickets.public import ticket_service
 from wr.settings import WarRoomSettings
 
@@ -146,8 +146,14 @@ class RoomService:
         slug: str,
         destination: str = "",
         phase: str = "explore",
+        seed_default_rules: bool = True,
     ) -> InitRoomResult:
-        """Create `.war-rooms/<slug>/`, `prototypes/`, `artifacts/`, and `warroom.db` idempotently."""
+        """Create `.war-rooms/<slug>/`, `prototypes/`, `artifacts/`, and `warroom.db` idempotently.
+
+        A new room is seeded from the default rules file (D41) unless `seed_default_rules` is False.
+        A missing file at the default path skips seeding; a missing `WR_DEFAULT_RULES` file or a malformed
+        file fails before anything is created.
+        """
         clean_slug = slug.strip()
         if not _SLUG_RE.match(clean_slug):
             raise ValidationError(
@@ -161,6 +167,9 @@ class RoomService:
         db_path = settings.room_db_path(clean_slug)
 
         already_existed = db_path.is_file()
+        default_rules, skipped = self._default_rules_for_init(
+            settings, seed=seed_default_rules, already_existed=already_existed
+        )
         room_dir.mkdir(parents=True, exist_ok=True)
         prototypes_dir.mkdir(parents=True, exist_ok=True)
         artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -174,6 +183,11 @@ class RoomService:
                     slug=clean_slug,
                     destination=destination,
                     phase=phase,
+                )
+                rules_seed = (
+                    rule_service.seed_rules(session, default_rules, source=settings.default_rules_path)
+                    if default_rules is not None
+                    else None
                 )
                 warning = (
                     f"War room '{clean_slug}' already exists at {db_path}; preserved existing data."
@@ -190,7 +204,23 @@ class RoomService:
             artifacts_dir=str(artifacts_dir),
             already_existed=already_existed,
             warning=warning,
+            rules_seed=rules_seed,
+            rules_seed_skipped=skipped,
         )
+
+    @staticmethod
+    def _default_rules_for_init(
+        settings: WarRoomSettings, *, seed: bool, already_existed: bool
+    ) -> tuple[list[DefaultRule] | None, str | None]:
+        """Return (rules to seed, None) or (None, reason seeding is skipped) for `init_room`."""
+        if already_existed:
+            return None, "room already existed; run `wr rule seed -r <slug>` to add missing default rules"
+        if not seed:
+            return None, "--no-default-rules"
+        path = settings.default_rules_path
+        if settings.default_rules_file is None and not path.is_file():
+            return None, f"no default rules file at {path}"
+        return rule_service.load_default_rules(path), None
 
     def rename_room(
         self: RoomService,

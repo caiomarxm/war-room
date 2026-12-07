@@ -73,6 +73,20 @@ def more_footer(hidden: int, command: str) -> str:
     return f"... {hidden} more hidden: `{command}`"
 
 
+CUT_MARKER = " […]"
+
+
+def cut_text(text: str, limit: int) -> str:
+    """Shorten `text` to at most `limit` chars, ending on a word boundary with a visible `[…]` marker."""
+    if len(text) <= limit:
+        return text
+    head = text[: max(1, limit - len(CUT_MARKER))]
+    boundary = head.rfind(" ")
+    if boundary >= len(head) // 2:
+        head = head[:boundary]
+    return head.rstrip(" ,;:-") + CUT_MARKER
+
+
 def get_command_token_cap(command_key: str) -> int:
     """Return the configured default token budget for a CLI command."""
     return COMMAND_TOKEN_CAPS.get(command_key, COMMAND_TOKEN_CAPS["default"])
@@ -161,7 +175,7 @@ def _shorten_long_top_level_strings(working: dict[str, Any], *, max_chars: int) 
             return True
         value = working.get(key)
         if isinstance(value, str) and len(value) > 240:
-            working[key] = value[:237] + "..."
+            working[key] = cut_text(value, 240)
     return _compact_json_length(working) <= max_chars
 
 
@@ -239,7 +253,7 @@ def _truncate_dict_strings(
         if key in protected_keys:
             continue
         if isinstance(value, str) and len(value) > max_str_len:
-            mapping[key] = value[: max(1, max_str_len - 3)] + "..."
+            mapping[key] = cut_text(value, max_str_len)
         else:
             _truncate_strings_recursive(value, max_str_len=max_str_len, protected_keys=protected_keys)
 
@@ -253,6 +267,6 @@ def _truncate_list_strings(
     """Truncate string elements in a list and recurse into nested containers."""
     for idx, item in enumerate(items):
         if isinstance(item, str) and len(item) > max_str_len:
-            items[idx] = item[: max(1, max_str_len - 3)] + "..."
+            items[idx] = cut_text(item, max_str_len)
         else:
             _truncate_strings_recursive(item, max_str_len=max_str_len, protected_keys=protected_keys)

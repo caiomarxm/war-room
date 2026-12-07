@@ -822,7 +822,7 @@ def test_clean_break_13_verbs_room_rename_artifact_dedupe_and_doc_cap(tmp_path: 
             input_text=f"## Body\nNote {i}\n",
         )
     capped = _text(root, ["doc", "list", "-r", room])
-    assert "... 3 more hidden: `wr doc list --full`" in capped
+    assert "... 3 more hidden: `wr doc list -r old-slug --full`" in capped
     full_list = _text(root, ["doc", "list", "--full", "-r", room])
     assert "(+3 more" not in full_list
     assert "notes/n-22" in full_list

@@ -25,6 +25,23 @@ class WarRoomSettings(BaseSettings):
         description="Fallback assignee name when claiming tickets without `--assignee`.",
     )
 
+    default_rules_file: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("default_rules_file", "WR_DEFAULT_RULES"),
+        description="Markdown file of rules seeded into new rooms; defaults to `.war-rooms/default-rules.md`.",
+    )
+
+    @field_validator("default_rules_file", mode="before")
+    @classmethod
+    def _normalize_default_rules_file(cls: type[WarRoomSettings], value: object) -> object:
+        """Expand `WR_DEFAULT_RULES`; a blank value means "use the default path"."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            return Path(stripped).expanduser().resolve() if stripped else None
+        if isinstance(value, Path):
+            return value.expanduser().resolve()
+        return value
+
     @field_validator("wr_home", mode="before")
     @classmethod
     def _normalize_wr_home(cls: type[WarRoomSettings], value: object) -> object:
@@ -51,6 +68,11 @@ class WarRoomSettings(BaseSettings):
     def war_rooms_dir(self: WarRoomSettings) -> Path:
         """Return the `.war-rooms` root directory inside `wr_home`."""
         return self.wr_home / ".war-rooms"
+
+    @property
+    def default_rules_path(self: WarRoomSettings) -> Path:
+        """Return the default rules file: `WR_DEFAULT_RULES`, else `<wr_home>/.war-rooms/default-rules.md`."""
+        return self.default_rules_file or self.war_rooms_dir / "default-rules.md"
 
     def room_dir(self: WarRoomSettings, slug: str) -> Path:
         """Return the directory path for a specific war room slug."""

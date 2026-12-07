@@ -32,3 +32,18 @@ class RuleDropResult(BaseModel):
     scope: RuleScope = Field(description="Rule scope.")
     status: RuleStatus = Field(default=RuleStatus.DROPPED, description="Updated status ('dropped').")
     idempotent: bool = Field(default=False, description="True if already dropped.")
+
+
+class DefaultRule(BaseModel):
+    """One rule parsed from the default rules file (`- <scope>: <text>`)."""
+
+    scope: RuleScope = Field(description="Injection scope for the seeded rule.")
+    text: str = Field(description="Rule statement.")
+
+
+class RuleSeedResult(BaseModel):
+    """Outcome of seeding a room from the default rules file."""
+
+    source: str = Field(description="Path of the default rules file that was read.")
+    added: list[Rule] = Field(default_factory=list, description="Rules added because the room lacked them.")
+    present_count: int = Field(default=0, description="Default rules the room already had (active or dropped).")

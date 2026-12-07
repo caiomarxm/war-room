@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 from typing import TypeVar
 
 from wr.cli.context import (
@@ -148,12 +149,19 @@ def handle_decision_list(args: argparse.Namespace) -> int:
             include_history=bool(args.history),
         ),
     )
+    filters = [
+        f"--topic {args.topic}" if args.topic else "",
+        f"--recent {args.recent}" if args.recent is not None else "",
+        f"--q {shlex.quote(args.query)}" if args.query else "",
+        "--history" if args.history else "",
+    ]
+    full_cmd = " ".join(["wr decision list -r", args.room, *[flag for flag in filters if flag], "--full"])
     return emit_command_output(
         args,
         result,
-        human_text=_format_decision_list_human(result, full=include_full),
+        human_text=_format_decision_list_human(result, full=include_full, full_cmd=full_cmd),
         command_key="default",
-        next_cmd=f"wr decision list -r {args.room} --full",
+        next_cmd=full_cmd,
     )
 
 
@@ -255,7 +263,7 @@ def _format_decision_human(decision: Decision) -> str:
     return f"Recorded {decision.id}{topic_part}: {decision.summary}"
 
 
-def _format_decision_list_human(result: DecisionListResult, *, full: bool = False) -> str:
+def _format_decision_list_human(result: DecisionListResult, *, full: bool, full_cmd: str) -> str:
     """Format `wr decision list` compactly (`D# [topic]: summary`)."""
     if not result.decisions:
         return "No matching decisions."
@@ -271,7 +279,7 @@ def _format_decision_list_human(result: DecisionListResult, *, full: bool = Fals
         lines.append(f"{dec.id}{topic_part}{status_tag}: {dec.summary}")
     if not full and len(result.decisions) > len(shown):
         remaining = len(result.decisions) - len(shown)
-        lines.append(more_footer(remaining, "wr decision list --full"))
+        lines.append(more_footer(remaining, full_cmd))
     return "\n".join(lines)
 
 

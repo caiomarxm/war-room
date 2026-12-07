@@ -111,7 +111,7 @@ def test_resume_stays_compact_even_on_heavy_room(wr_home: Path) -> None:
     assert "Decisions (30):" in compact_text
     assert "Fog open (12):" in compact_text
     assert "... 8 more hidden: `wr fog list -r heavy-room`" in compact_text
-    assert "... 25 more hidden: `wr decision list -r heavy-room`" in compact_text
+    assert "... 25 more hidden: `wr decision list -r heavy-room --full`" in compact_text
     assert "[topic-" in compact_text
 
     # --full returns all 30 decisions and 12 fog items in JSON

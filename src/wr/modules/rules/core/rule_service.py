@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from sqlmodel import Session
 
 from wr.commons.errors import NotFoundError, ValidationError
 from wr.commons.types import RuleScope, RuleStatus, TicketType, utc_now_iso
 from wr.database.meta_repository import meta_repository
-from wr.modules.rules.core.models import Rule, RuleDropResult, RuleListResult
+from wr.modules.rules.core.models import DefaultRule, Rule, RuleDropResult, RuleListResult, RuleSeedResult
 from wr.modules.rules.database.rule_repository import rule_repository
 from wr.modules.rules.database.tables import RuleRow
 
 _RULE_COUNTER_KEY = "last_rule_id"
+_BULLET_RE = re.compile(r"^\s*[-*]\s+(?P<body>.+)$")
+_SCOPED_RULE_RE = re.compile(r"^(?P<scope>[a-z]+):\s+(?P<text>\S.*)$")
 _TICKET_TYPE_TO_SCOPE: dict[TicketType, RuleScope] = {
     TicketType.IMPL: RuleScope.IMPL,
     TicketType.RESEARCH: RuleScope.RESEARCH,
@@ -92,6 +97,45 @@ class RuleService:
             status=RuleStatus.DROPPED,
             idempotent=False,
         )
+
+    def load_default_rules(self: RuleService, path: Path) -> list[DefaultRule]:
+        """Parse the default rules file: every Markdown bullet must be `- <scope>: <text>`; other lines are prose."""
+        if not path.is_file():
+            raise NotFoundError(
+                f"Default rules file not found: {path}",
+                hint="Create it or point `WR_DEFAULT_RULES` at it.",
+            )
+        rules: list[DefaultRule] = []
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            bullet = _BULLET_RE.match(line)
+            if bullet is None:
+                continue
+            rules.append(self._parse_default_rule(bullet.group("body").strip(), path=path, line_no=line_no))
+        return rules
+
+    def seed_rules(self: RuleService, session: Session, rules: list[DefaultRule], *, source: Path) -> RuleSeedResult:
+        """Add each rule the room lacks; a rule already present (active or dropped) is kept as is."""
+        existing = {(row.scope, row.text) for row in rule_repository.list_rules(session, status=None)}
+        added: list[Rule] = []
+        for rule in rules:
+            key = (rule.scope.value, rule.text)
+            if key in existing:
+                continue
+            added.append(self.add_rule(session, text=rule.text, scope=rule.scope))
+            existing.add(key)
+        return RuleSeedResult(source=str(source), added=added, present_count=len(rules) - len(added))
+
+    @staticmethod
+    def _parse_default_rule(body: str, *, path: Path, line_no: int) -> DefaultRule:
+        """Parse one bullet body into a `DefaultRule`, failing on a missing or unknown scope."""
+        match = _SCOPED_RULE_RE.match(body)
+        scopes = ", ".join(scope.value for scope in RuleScope)
+        if match is None or match.group("scope") not in {scope.value for scope in RuleScope}:
+            raise ValidationError(
+                f"{path}:{line_no}: bullet is not a rule: {body!r}",
+                hint=f"Write every bullet as `- <scope>: <text>`, with scope one of: {scopes}.",
+            )
+        return DefaultRule(scope=RuleScope(match.group("scope")), text=match.group("text").strip())
 
     def _require_row(self: RuleService, session: Session, rule_id: str) -> RuleRow:
         """Fetch rule by `R#` (or bare number) or raise `NotFoundError`."""

@@ -45,6 +45,7 @@ def invoke_wr(
     stderr_buf = io.StringIO()
     try:
         os.environ["WR_HOME"] = str(wr_home)
+        os.environ.pop("WR_DEFAULT_RULES", None)
         if unset_wr_room:
             os.environ.pop("WR_ROOM", None)
         if extra_env:
@@ -112,6 +113,7 @@ def run_wr(
     """Execute the real `wr` CLI via `python -m wr.cli.app` in an isolated environment."""
     env = dict(os.environ)
     env["WR_HOME"] = str(wr_home)
+    env.pop("WR_DEFAULT_RULES", None)
     if unset_wr_room:
         env.pop("WR_ROOM", None)
     if extra_env:

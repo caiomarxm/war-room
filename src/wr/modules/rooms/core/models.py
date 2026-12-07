@@ -10,7 +10,7 @@ from wr.commons.types import CleanseMode, EntityKind
 from wr.modules.decisions.public import Decision, DecisionReadResult, DecisionStub
 from wr.modules.docs.public import DocFullResult, DocOutlineResult, DocSectionResult, LinksResult
 from wr.modules.fog.public import FogStub
-from wr.modules.rules.public import Rule
+from wr.modules.rules.public import Rule, RuleSeedResult
 from wr.modules.tickets.public import TicketReadResult, TicketStub
 
 ReadEntityResult = (
@@ -95,6 +95,8 @@ class InitRoomResult(BaseModel):
     artifacts_dir: str = Field(description="Path to the room's `artifacts/` directory.")
     already_existed: bool = Field(default=False, description="True if the room database already existed.")
     warning: str | None = Field(default=None, description="Optional idempotency warning when room existed.")
+    rules_seed: RuleSeedResult | None = Field(default=None, description="Default rules seeded into a new room.")
+    rules_seed_skipped: str | None = Field(default=None, description="Why default rules were not seeded, if not.")
 
 
 class RoomRenameResult(BaseModel):

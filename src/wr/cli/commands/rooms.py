@@ -97,6 +97,11 @@ def register_room_commands(
     p_init.add_argument("slug", help="Unique directory slug.")
     p_init.add_argument("--destination", default="", help="High-level room objective.")
     p_init.add_argument("--phase", default="explore", help="Initial phase slug (default: explore).")
+    p_init.add_argument(
+        "--no-default-rules",
+        action="store_true",
+        help="Skip seeding rules from WR_DEFAULT_RULES (default: <WR_HOME>/.war-rooms/default-rules.md).",
+    )
     p_init.set_defaults(handler=handle_init)
 
     p_list = room_sub.add_parser("list", help="List all rooms under WR_HOME", parents=[shared])
@@ -140,6 +145,7 @@ def handle_init(args: argparse.Namespace) -> int:
         slug=args.slug,
         destination=args.destination,
         phase=args.phase,
+        seed_default_rules=not args.no_default_rules,
     )
     if result.warning and not use_json_output(args):
         print(f"Warning: {result.warning}", file=sys.stderr)
@@ -390,6 +396,10 @@ def _format_init_human(result: InitRoomResult) -> str:
         f"  prototypes: {result.prototypes_dir}",
         f"  artifacts:  {result.artifacts_dir}",
     ]
+    if result.rules_seed is not None:
+        lines.append(f"  rules:      {len(result.rules_seed.added)} default rules from {result.rules_seed.source}")
+    elif result.rules_seed_skipped:
+        lines.append(f"  rules:      none seeded ({result.rules_seed_skipped})")
     if result.room.destination:
         lines.insert(1, f"  destination: {result.room.destination}")
     return "\n".join(lines)
@@ -438,7 +448,7 @@ def _format_resume_human(payload: ResumePayload, *, full: bool = False) -> str:
             topic_tag = f" [{dec.topic}]" if dec.topic else ""
             lines.append(f"  {dec.id}{topic_tag}: {dec.summary}")
         hidden = payload.active_decision_total - len(shown_decisions)
-        _append_footer(lines, hidden, f"wr decision list -r {slug}", indent="  ")
+        _append_footer(lines, hidden, f"wr decision list -r {slug} --full", indent="  ")
 
     if payload.rules:
         shown_rules = payload.rules if full else payload.rules[:_MAX_RESUME_RULES_TEXT]

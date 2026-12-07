@@ -178,13 +178,14 @@ def handle_doc_list(args: argparse.Namespace) -> int:
             include_archived=bool(args.include_archived),
         ),
     )
-    room_flag = f" -r {args.room}" if getattr(args, "room", None) else ""
+    filters = [f"--kind {args.kind}" if args.kind else "", "--all" if args.include_archived else ""]
+    full_cmd = " ".join(["wr doc list -r", args.room, *[flag for flag in filters if flag], "--full"])
     return emit_command_output(
         args,
         result,
-        human_text=_format_doc_list_human(result, full=include_full),
+        human_text=_format_doc_list_human(result, full=include_full, full_cmd=full_cmd),
         command_key="default",
-        next_cmd=f"wr doc list{room_flag} --full",
+        next_cmd=full_cmd,
     )
 
 
@@ -276,7 +277,7 @@ def _format_doc_archive_human(result: DocArchiveResult) -> str:
     return f"Archived doc {result.doc_id} [{result.kind.value}]{suffix}: {result.title}"
 
 
-def _format_doc_list_human(result: DocListResult, *, full: bool = False) -> str:
+def _format_doc_list_human(result: DocListResult, *, full: bool, full_cmd: str) -> str:
     """Format `wr doc list` capped to 20 entries by default unless `--full`."""
     if not result.docs:
         return "No matching documents."
@@ -287,7 +288,7 @@ def _format_doc_list_human(result: DocListResult, *, full: bool = False) -> str:
         lines.append(f"{doc.doc_id} [{tag}] (~{doc.token_est} tok, {doc.section_count} sec) — {doc.title}")
     if not full and len(result.docs) > len(shown):
         remaining = len(result.docs) - len(shown)
-        lines.append(more_footer(remaining, "wr doc list --full"))
+        lines.append(more_footer(remaining, full_cmd))
     return "\n".join(lines)
 
 
