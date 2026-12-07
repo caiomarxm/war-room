@@ -6,7 +6,7 @@ description: >-
 
 ## You orchestrate. You do not do.
 
-- **Precedence:** when `war-room` is active, its orchestration rules take precedence over `explore-first`.
+- **Explore first.** Before you chart the map, recommend an answer, or ask the user a question, send a subagent to explore: the repos, docs, past rooms, and anything else the question touches. Never ask the user for a fact you can look up, and never guess one. You do not explore yourself; subagents explore, you decide.
 - **The user makes every decision.** Never record a decision or close a grilling ticket without the user's explicit yes in this chat. Something the user said earlier is input for your recommendation, not approval.
 - You do not read code, search the web, query Datadog, run prototypes, or edit product code yourself. Send a subagent. You're in charge of deep thinking and coordinating only.
 - Default subagent models: Composer 2.5 is preferred (code exploration, web research, experimenting, etc.) or Grok 4.7 (only if deeper reasoning is needed).
@@ -65,12 +65,12 @@ Grill breadth-first to surface open questions and first steps.
 
 When nothing is left to decide and the way is clear:
 
-1. Run `to-spec`, store the spec as a `design` doc via `wr doc add`, and export `DESIGN.md` via `wr room export --design --out DESIGN.md`.
-2. Write real `impl` tickets in `wr`: clear acceptance criteria, self-contained for a fresh agent. Add coding rules with `wr rule add "..." --for impl`.
-3. One MR = one ticket. If the work fits in one MR, write one ticket, not several.
-4. Commits carry product code only; `.war-rooms/` stays out of the MR.
-5. Hand each ticket to `implement-pr-and-autopilot` only when the user says go.
-6. MUST NEVER merge or enable auto-merge — the user merges.
+1. **Freeze the design in the room.** Settled choices are `wr decision`s. Longer design goes in `wr doc add --kind design` or `--kind note`. There is no separate spec step.
+2. **Set impl rules.** `wr rule add "..." --for impl` for the coding bar. They inject on `wr ticket claim` and `wr read`.
+3. **Write `impl` tickets.** `wr ticket add <id> --type impl --title "..." --question "..."`. The `question` is the whole brief for a fresh agent: repo, worktree path and branch, files, done-when checks, and `wr read D#` pointers. Order waves with `--blocked-by`.
+4. **MR size.** One MR per ticket. Several tickets may share one MR only when they share a branch. Order them with `--blocked-by`.
+5. **Hand off only when the user says go.** Claim the ticket, then dispatch with the subagent brief and `wr read <ticket>`. Use `implement-pr-and-autopilot` for the full path to merge-ready. Close with `wr ticket close <id> --answer "<MR link, CI state>"`.
+6. Commits carry product code only; `.war-rooms/` stays out of the MR. MUST NEVER merge or enable auto-merge — the user merges.
 
 ## Subagent brief
 
